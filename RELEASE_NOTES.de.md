@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.0.7 (2026-12-06)
+
+- Anwendung und optionaler Mirror-Webserver sind für Linux AMD64, ARM64 und ARMv7 (armhf) verfügbar. Compose wählt die passende Variante aus demselben Tag.
+- Alle Plattformen mit aktualisierter Python-3.13.18-Basis und aktuellen Debian-13-Paketen neu gebaut. Cryptography auf 51.0.1, CFFI auf 2.1.1 und MarkupSafe auf 3.0.4 aktualisiert.
+- CFFI für ARMv7 wird in einer separaten Build-Stufe aus einem geprüften Quellarchiv gebaut. Das optionale nginx-Image mit Version 1.30.8 enthält aktuelle Alpine-Pakete.
+
 ## v1.0.6 (2026-11-27)
 
 - Container-Basis auf Debian 13 mit Python 3.13.18 aktualisiert und mit aktuellen Trixie-Paketen neu gebaut. Der optionale Mirror-Webserver verwendet nginx 1.30.8 Alpine Slim.

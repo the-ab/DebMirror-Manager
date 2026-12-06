@@ -14,6 +14,8 @@ docker-compose/
 
 Beide Varianten verwenden `ghcr.io/the-ab/debmirror-manager:${DMM_IMAGE_TAG:-latest}` und benötigen weder den übrigen Projektordner noch einen lokalen Docker-Build.
 
+Docker wählt automatisch das passende Image für Linux AMD64, ARM64 oder ARMv7 (armhf). Die Variante mit Mirror-HTTP verwendet zusätzlich das aktualisierte Image `ghcr.io/the-ab/debmirror-manager:nginx-v1.0.7`.
+
 ## Welche Variante verwenden?
 
 ### Mit optionalem nginx-Mirrorserver
@@ -59,7 +61,7 @@ docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml up -d
 - `DATA_PATH`: dauerhaftes und beschreibbares Hostverzeichnis für Verwaltungsdaten.
 - `MIRROR_PATH`: Hostverzeichnis der Mirror-Daten.
 - `WEBUI_BIND_ADDRESS` und `WEBUI_PORT`: gewünschte Erreichbarkeit der WebUI.
-- `DMM_IMAGE_TAG`: `latest` oder ein fester Tag wie `v1.0.6`.
+- `DMM_IMAGE_TAG`: `latest` oder ein fester Tag wie `v1.0.7`.
 - `APP_TIMEZONE`: korrekte IANA-Zeitzone.
 - Bei nginx zusätzlich `MIRROR_HTTP_BIND_ADDRESS` und `MIRROR_HTTP_PORT`.
 - Bei Migration einer bestehenden Installation `APP_SECRET_KEY` **vor dem ersten Start** übernehmen.
@@ -83,7 +85,7 @@ Die Projekt-`.gitignore` erlaubt nur die Vorlagen `.env.example` und `.env.no-ng
 
 | Variable | Standard | Einordnung | Bedeutung |
 |---|---:|---|---|
-| `DMM_IMAGE_TAG` | `latest` | empfohlen | Container-Image-Tag. `latest` folgt dem neuesten Release; `v1.0.6` bindet die Installation an diese Version. |
+| `DMM_IMAGE_TAG` | `latest` | empfohlen | Container-Image-Tag. `latest` folgt dem neuesten Release; `v1.0.7` bindet die Installation an diese Version. |
 | `COMPOSE_PROFILES` | `mirror-http` | nur Vollvariante | Aktiviert in `compose.yaml` den optionalen nginx-Dienst. Leer lassen, wenn `compose.yaml` ohne nginx gestartet werden soll. In der No-nginx-Variante nicht vorhanden. |
 | `WEBUI_BIND_ADDRESS` | `0.0.0.0` | prüfen/anpassen | Host-Adresse, an die der WebUI-Port gebunden wird. Für rein lokalen Zugriff z. B. `127.0.0.1`; für Netzwerkzugriff `0.0.0.0` oder eine konkrete Host-IP. |
 | `WEBUI_PORT` | `8111` | prüfen/anpassen | Extern erreichbarer TCP-Port der WebUI. |
