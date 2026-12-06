@@ -14,6 +14,8 @@ docker-compose/
 
 Both variants use `ghcr.io/the-ab/debmirror-manager:${DMM_IMAGE_TAG:-latest}` and require neither the rest of the project directory nor a local Docker build.
 
+Docker automatically selects the image for Linux AMD64, ARM64 or ARMv7 (armhf). The mirror HTTP variant also uses the refreshed image `ghcr.io/the-ab/debmirror-manager:nginx-v1.0.7`.
+
 ## Which variant should be used?
 
 ### With optional nginx mirror server
@@ -59,7 +61,7 @@ docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml up -d
 - `DATA_PATH`: persistent writable host directory for management data.
 - `MIRROR_PATH`: host directory containing the mirror data.
 - `WEBUI_BIND_ADDRESS` and `WEBUI_PORT`: required WebUI reachability.
-- `DMM_IMAGE_TAG`: `latest` or a pinned tag such as `v1.0.6`.
+- `DMM_IMAGE_TAG`: `latest` or a pinned tag such as `v1.0.7`.
 - `APP_TIMEZONE`: correct IANA time zone.
 - With nginx, also review `MIRROR_HTTP_BIND_ADDRESS` and `MIRROR_HTTP_PORT`.
 - When migrating an existing installation, copy `APP_SECRET_KEY` **before the first start**.
@@ -83,7 +85,7 @@ The project `.gitignore` permits only the `.env.example` and `.env.no-nginx.exam
 
 | Variable | Default | Classification | Purpose |
 |---|---:|---|---|
-| `DMM_IMAGE_TAG` | `latest` | recommended | Container image tag. `latest` follows the newest release; `v1.0.6` pins the installation to this release. |
+| `DMM_IMAGE_TAG` | `latest` | recommended | Container image tag. `latest` follows the newest release; `v1.0.7` pins the installation to this release. |
 | `COMPOSE_PROFILES` | `mirror-http` | full variant only | Enables the optional nginx service in `compose.yaml`. Leave empty to run `compose.yaml` without nginx. Not present in the no-nginx variant. |
 | `WEBUI_BIND_ADDRESS` | `0.0.0.0` | review/change | Host address used to bind the WebUI port. Use `127.0.0.1` for local-only access, or `0.0.0.0` / a specific host IP for network access. |
 | `WEBUI_PORT` | `8111` | review/change | Externally reachable TCP port for the WebUI. |
