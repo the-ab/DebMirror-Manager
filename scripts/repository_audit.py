@@ -90,8 +90,8 @@ def audit_release_version(findings: list[str]) -> None:
             findings.append(f"missing image-install environment template: {rel_name}")
             continue
         env_text = env_path.read_text(encoding="utf-8")
-        if "DMM_IMAGE_TAG=latest" not in env_text:
-            findings.append(f"image-install environment template lacks DMM_IMAGE_TAG=latest: {rel_name}")
+        if re.findall(r"(?m)^DMM_IMAGE_TAG=(.*)$", env_text) != [f"v{version}"]:
+            findings.append(f"image-install environment template must pin v{version}: {rel_name}")
         if f"v{version}" not in env_text:
             findings.append(f"image-install environment template does not mention current version tag: {rel_name}")
         env_variables[rel_name] = {

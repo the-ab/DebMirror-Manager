@@ -1,5 +1,10 @@
 # Release Notes
 
+## v1.0.8 (2026-12-10)
+
+- Rebuild the app for AMD64, ARM64 and ARMv7 with Debian's glibc fix for CVE-2026-136270.
+- Update the optional mirror web server to nginx 1.30.9 Alpine Slim with the December security fixes.
+
 ## v1.0.7 (2026-12-06)
 
 - Published the application and optional mirror web server for Linux AMD64, ARM64 and ARMv7 (armhf). Compose selects the matching image from the same tag.
