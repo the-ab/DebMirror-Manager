@@ -72,7 +72,7 @@ def test_standalone_ghcr_compose_bundle():
     env_names = set()
     for env_path in env_paths:
         env_text = env_path.read_text(encoding="utf-8")
-        assert "DMM_IMAGE_TAG=latest" in env_text
+        assert re.findall(r"(?m)^DMM_IMAGE_TAG=(.*)$", env_text) == [f"v{version}"]
         assert f"v{version}" in env_text
         env_names.update(
             line.split("=", 1)[0].strip()
