@@ -1,5 +1,10 @@
 # Release Notes
 
+## v1.0.8 (2026-12-10)
+
+- Debian-glibc-Sicherheitsfix für CVE-2026-136270 in der App für AMD64, ARM64 und ARMv7.
+- Optionaler Mirror-Webserver auf nginx 1.30.9 Alpine Slim mit den Dezember-Sicherheitsfixes aktualisiert.
+
 ## v1.0.7 (2026-12-06)
 
 - Anwendung und optionaler Mirror-Webserver sind für Linux AMD64, ARM64 und ARMv7 (armhf) verfügbar. Compose wählt die passende Variante aus demselben Tag.

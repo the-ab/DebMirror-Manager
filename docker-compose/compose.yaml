@@ -164,7 +164,7 @@ services:
       start_period: 30s
 
   mirror-nginx:
-    image: ghcr.io/the-ab/debmirror-manager:nginx-v1.0.7
+    image: ghcr.io/the-ab/debmirror-manager:nginx-v1.0.8
     pull_policy: missing
     container_name: debmirror-nginx
     restart: unless-stopped

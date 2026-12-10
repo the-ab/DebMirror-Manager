@@ -2,6 +2,7 @@ FROM python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfe
 
 RUN apt-get update \
     && apt-get upgrade -y \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc6)" ge 2.41-12+deb13u6 \
     && rm -rf /var/lib/apt/lists/*
 
 FROM base AS python-dependencies
