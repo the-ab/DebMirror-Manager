@@ -582,6 +582,24 @@ def init_db() -> None:
             con.execute("ALTER TABLE api_tokens ADD COLUMN last_used_ip TEXT DEFAULT ''")
 
         health_columns = {row["name"] for row in con.execute("PRAGMA table_info(healthchecks)").fetchall()}
+        for column, default in (("failure_threshold", 1), ("recovery_threshold", 1), ("result_streak", 0)):
+            if column not in health_columns:
+                con.execute(f"ALTER TABLE healthchecks ADD COLUMN {column} INTEGER NOT NULL DEFAULT {default}")
+        con.execute("""CREATE TABLE IF NOT EXISTS healthcheck_history (
+            id INTEGER PRIMARY KEY,
+            check_id INTEGER NOT NULL REFERENCES healthchecks(id) ON DELETE CASCADE,
+            checked_at TEXT NOT NULL, ok INTEGER NOT NULL, status_code INTEGER,
+            latency_ms INTEGER NOT NULL, attempts INTEGER NOT NULL, error TEXT NOT NULL
+        )""")
+        con.execute("CREATE INDEX IF NOT EXISTS history_by_check ON healthcheck_history(check_id,id)")
+        con.execute("""CREATE TRIGGER IF NOT EXISTS reset_changed_healthcheck
+            AFTER UPDATE OF url,method,expected_status ON healthchecks
+            WHEN NEW.url != OLD.url OR NEW.method != OLD.method OR NEW.expected_status != OLD.expected_status
+            BEGIN
+                DELETE FROM healthcheck_history WHERE check_id=NEW.id;
+                UPDATE healthchecks SET last_check_at='', last_ok=NULL, last_status_code=NULL,
+                    last_latency_ms=NULL, last_error='', last_notify_state='', result_streak=0 WHERE id=NEW.id;
+            END""")
         if "allow_private" not in health_columns:
             con.execute("ALTER TABLE healthchecks ADD COLUMN allow_private INTEGER NOT NULL DEFAULT 0")
             # Vorhandene lokale Healthchecks werden als bewusst konfiguriert
@@ -6088,13 +6106,24 @@ def scheduler_loop() -> None:
     while True:
         try:
             scheduler_scan()
-            healthcheck_scan()
-            update_check_scan()
             process_queued_size_calculations()
             auto_size_recalculation_scan()
         except Exception as exc:
             add_event("error", f"Scheduler-/Healthcheck-Fehler: {exc}")
         time.sleep(SCHEDULER_SCAN_SECONDS)
+
+
+def network_monitor_loop() -> None:
+    # Network I/O must never consume the scheduler's dispatch window.
+    pause = threading.Event()
+    pause.wait(5)
+    while True:
+        try:
+            healthcheck_scan()
+            update_check_scan()
+        except Exception as exc:
+            add_event("warning", f"Healthcheck/Update: {exc}")
+        pause.wait(max(1, SCHEDULER_SCAN_SECONDS))
 
 
 def start_scheduler_thread() -> None:
@@ -6103,6 +6132,7 @@ def start_scheduler_thread() -> None:
         return
     thread = threading.Thread(target=scheduler_loop, daemon=True, name="debmirror-scheduler")
     thread.start()
+    threading.Thread(target=network_monitor_loop, daemon=True, name="debmirror-monitor").start()
     SCHEDULER_STARTED = True
 
 
@@ -12955,7 +12985,7 @@ def build_config_export() -> Dict[str, Any]:
             notify_export.pop(field, None)
         safe_settings["notify"] = notify_export
     with db() as con:
-        healthchecks = [row_to_dict(r) for r in con.execute("SELECT name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private FROM healthchecks ORDER BY name").fetchall()]
+        healthchecks = [row_to_dict(r) for r in con.execute("SELECT name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private, failure_threshold, recovery_threshold FROM healthchecks ORDER BY name").fetchall()]
         schedules = [row_to_dict(r) for r in con.execute("SELECT name, job_kind, mirror_id, script_name, script_selection, script_names, enabled, schedule_type, times, weekdays, interval_hours, dry_run, origin FROM job_schedules ORDER BY name").fetchall()]
     return {"format": "debmirror-manager-config", "format_version": 2, "app_version": APP_VERSION, "exported_at": now_iso(), "mirrors": mirrors, "healthchecks": healthchecks, "schedules": schedules, "settings": safe_settings}
 
@@ -12999,6 +13029,7 @@ def import_config_data(data: Dict[str, Any], replace_existing: bool = False) -> 
                 "timeout_seconds": int(h.get("timeout_seconds") or 10), "interval_minutes": int(h.get("interval_minutes") or 60),
                 "enabled": 1 if h.get("enabled", 1) else 0, "allow_private": 1 if h.get("allow_private") else 0, "updated_at": now_iso(), "created_at": now_iso(),
             }
+            vals.update(healthcheck_thresholds(h))
             if not vals["name"] or not vals["url"]:
                 continue
             vals["timeout_seconds"] = max(1, min(120, vals["timeout_seconds"]))
@@ -13016,10 +13047,10 @@ def import_config_data(data: Dict[str, Any], replace_existing: bool = False) -> 
                     raise ValueError(f"Healthcheck {vals['name']}: HTTP-Status muss zwischen 100 und 599 liegen.")
                 validate_outbound_url(vals["url"], allowed_schemes=("http", "https"), allow_private=bool(vals["allow_private"]))
             if row and replace_existing:
-                con.execute("UPDATE healthchecks SET url=:url, expected_status=:expected_status, method=:method, timeout_seconds=:timeout_seconds, interval_minutes=:interval_minutes, enabled=:enabled, allow_private=:allow_private, updated_at=:updated_at WHERE id=:id", {**vals, "id": row["id"]})
+                con.execute("UPDATE healthchecks SET url=:url, expected_status=:expected_status, method=:method, timeout_seconds=:timeout_seconds, interval_minutes=:interval_minutes, enabled=:enabled, allow_private=:allow_private, failure_threshold=:failure_threshold, recovery_threshold=:recovery_threshold, result_streak=0, last_notify_state=CASE WHEN url=:url AND method=:method AND expected_status=:expected_status THEN last_notify_state ELSE '' END, updated_at=:updated_at WHERE id=:id", {**vals, "id": row["id"]})
                 imported["healthchecks"] += 1
             elif not row:
-                con.execute("INSERT INTO healthchecks(name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private, created_at, updated_at) VALUES (:name, :url, :expected_status, :method, :timeout_seconds, :interval_minutes, :enabled, :allow_private, :created_at, :updated_at)", vals)
+                con.execute("INSERT INTO healthchecks(name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private, failure_threshold, recovery_threshold, created_at, updated_at) VALUES (:name, :url, :expected_status, :method, :timeout_seconds, :interval_minutes, :enabled, :allow_private, :failure_threshold, :recovery_threshold, :created_at, :updated_at)", vals)
                 imported["healthchecks"] += 1
         for sched in data.get("schedules", []):
             name = str(sched.get("name") or "").strip()
@@ -13550,7 +13581,47 @@ def _run_healthcheck_probe(check: Dict[str, Any], method: str, timeout_seconds: 
         }
 
 
+HEALTHCHECK_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="healthcheck")
+HEALTHCHECK_LOCK = threading.Lock()
+HEALTHCHECK_RUNNING: set[int] = set()
+
+
+class HealthcheckBusy(RuntimeError):
+    pass
+
+
+def _reserve_check(check_id: int) -> bool:
+    with HEALTHCHECK_LOCK:
+        if check_id in HEALTHCHECK_RUNNING:
+            return False
+        HEALTHCHECK_RUNNING.add(check_id)
+        return True
+
+
 def run_healthcheck_once(check: Dict[str, Any]) -> Dict[str, Any]:
+    if not _reserve_check(check["id"]):
+        raise HealthcheckBusy("Diese Prüfung läuft bereits.")
+    return _run_reserved_check(check["id"], scheduled=False)
+
+
+def _run_reserved_check(check_id: int, scheduled: bool):
+    try:
+        # A queued check may have been deleted, edited or disabled while waiting.
+        current = get_healthcheck(check_id)
+        if current and (current["enabled"] or not scheduled):
+            return _probe_and_record(current)
+        if not scheduled:
+            raise ValueError("Healthcheck nicht gefunden.")
+    except Exception as exc:
+        if not scheduled:
+            raise
+        add_event("warning", f"Healthcheck #{check_id}: {exc}")
+    finally:
+        with HEALTHCHECK_LOCK:
+            HEALTHCHECK_RUNNING.discard(check_id)
+
+
+def _probe_and_record(check: Dict[str, Any]) -> Dict[str, Any]:
     method = (check.get("method") or "GET").upper()
     if method not in {"GET", "HEAD", "PING", "FTP"}:
         method = "GET"
@@ -13570,14 +13641,27 @@ def run_healthcheck_once(check: Dict[str, Any]) -> Dict[str, Any]:
     state = "ok" if ok else "error"
     previous_state = str(check.get("last_notify_state") or "").strip().lower()
     checked_at = now_iso()
+    streak = int(check["result_streak"]) + 1 if check["last_ok"] == int(ok) else 1
+    threshold = check["recovery_threshold" if ok else "failure_threshold"]
+    confirmed = streak >= threshold or (ok and previous_state != "error")
+    notify_state = state if confirmed else previous_state
     with db() as con:
-        con.execute(
-            "UPDATE healthchecks SET last_check_at=?, last_ok=?, last_status_code=?, last_latency_ms=?, last_error=?, last_notify_state=? WHERE id=?",
-            (checked_at, 1 if ok else 0, status_code, latency, err, state, check["id"]),
+        updated = con.execute(
+            """UPDATE healthchecks SET last_check_at=?, last_ok=?, last_status_code=?, last_latency_ms=?,
+               last_error=?, last_notify_state=?, result_streak=? WHERE id=? AND updated_at=?""",
+            (checked_at, int(ok), status_code, latency, err, notify_state, streak, check["id"], check["updated_at"]),
         )
+        if not updated.rowcount:
+            raise HealthcheckBusy("Die Prüfung wurde zwischenzeitlich geändert.")
+        con.execute("""INSERT INTO healthcheck_history
+            (check_id,checked_at,ok,status_code,latency_ms,attempts,error) VALUES (?,?,?,?,?,?,?)""",
+            (check["id"], checked_at, int(ok), status_code, latency, attempt, err[:500]))
+        con.execute("""DELETE FROM healthcheck_history WHERE check_id=? AND id NOT IN
+                    (SELECT id FROM healthcheck_history WHERE check_id=? ORDER BY id DESC LIMIT 20)""",
+                    (check["id"], check["id"]))
 
     notify_cfg = notification_settings()
-    if notify_cfg.get("enabled"):
+    if confirmed and notify_cfg.get("enabled"):
         if not ok and notify_cfg.get("on_healthcheck_error") and previous_state != "error":
             if method == "PING":
                 detail = f"Ping-Ziel: {check['url']}\nStatus: fehlgeschlagen\nFehler: {err}\nZeit: {checked_at}"
@@ -13627,10 +13711,26 @@ def healthcheck_scan() -> None:
                 last_at = None
         interval = max(1, int(check.get("interval_minutes") or 60))
         if not last_at or now - last_at >= dt.timedelta(minutes=interval):
-            try:
-                run_healthcheck_once(check)
-            except Exception as exc:
-                add_event("warning", f"Healthcheck Fehler: {check.get('name')}: {exc}")
+            if _reserve_check(check["id"]):
+                try:
+                    HEALTHCHECK_POOL.submit(_run_reserved_check, check["id"], True)
+                except Exception:
+                    with HEALTHCHECK_LOCK:
+                        HEALTHCHECK_RUNNING.discard(check["id"])
+                    raise
+
+
+def healthcheck_history():
+    grouped = {}
+    with db() as con:
+        for row in con.execute("SELECT * FROM healthcheck_history ORDER BY id DESC"):
+            grouped.setdefault(row["check_id"], []).append(dict(row))
+    return grouped
+
+
+def healthcheck_thresholds(data):
+    return {name: max(1, min(10, int(data.get(name) or 1)))
+            for name in ("failure_threshold", "recovery_threshold")}
 
 
 @app.route("/healthchecks", methods=["GET", "POST"])
@@ -13654,6 +13754,8 @@ def healthchecks_page():
                     "interval_minutes": max(1, int(request.form.get("interval_minutes") or 60)),
                     "enabled": bool_from_form("enabled"), "allow_private": bool_from_form("allow_private"), "updated_at": now_iso(),
                 }
+                values.update(healthcheck_thresholds(request.form))
+                values["updated_at"] = local_now().isoformat(timespec="microseconds")
                 if not values["name"] or not values["url"]:
                     raise ValueError("Name und Zieladresse sind Pflichtfelder.")
                 if values["method"] not in {"GET", "HEAD", "PING", "FTP"}:
@@ -13671,10 +13773,10 @@ def healthchecks_page():
                 with db() as con:
                     if check_id_raw:
                         values["id"] = int(check_id_raw)
-                        con.execute("UPDATE healthchecks SET name=:name, url=:url, expected_status=:expected_status, method=:method, timeout_seconds=:timeout_seconds, interval_minutes=:interval_minutes, enabled=:enabled, allow_private=:allow_private, updated_at=:updated_at WHERE id=:id", values)
+                        con.execute("UPDATE healthchecks SET name=:name, url=:url, expected_status=:expected_status, method=:method, timeout_seconds=:timeout_seconds, interval_minutes=:interval_minutes, enabled=:enabled, allow_private=:allow_private, failure_threshold=:failure_threshold, recovery_threshold=:recovery_threshold, result_streak=0, last_notify_state=CASE WHEN url=:url AND method=:method AND expected_status=:expected_status THEN last_notify_state ELSE '' END, updated_at=:updated_at WHERE id=:id", values)
                     else:
                         values["created_at"] = now_iso()
-                        con.execute("INSERT INTO healthchecks(name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private, created_at, updated_at) VALUES (:name, :url, :expected_status, :method, :timeout_seconds, :interval_minutes, :enabled, :allow_private, :created_at, :updated_at)", values)
+                        con.execute("INSERT INTO healthchecks(name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private, failure_threshold, recovery_threshold, created_at, updated_at) VALUES (:name, :url, :expected_status, :method, :timeout_seconds, :interval_minutes, :enabled, :allow_private, :failure_threshold, :recovery_threshold, :created_at, :updated_at)", values)
                 flash("Healthcheck gespeichert.", "success")
                 return redirect(url_for("healthchecks_page"))
             if action == "delete":
@@ -13692,7 +13794,8 @@ def healthchecks_page():
             raise ValueError("Unbekannte Aktion.")
         except Exception as exc:
             flash(str(exc), "danger")
-    return render_template("healthchecks.html", checks=list_healthchecks(), edit_check=edit_check)
+    return render_template("healthchecks.html", checks=list_healthchecks(), edit_check=edit_check,
+                           history=healthcheck_history())
 
 
 @app.route("/api/v1/schedules")
@@ -13713,7 +13816,10 @@ def api_healthcheck_run(check_id: int):
     check = get_healthcheck(check_id)
     if not check:
         return jsonify({"ok": False, "error": "Healthcheck not found"}), 404
-    return jsonify({"ok": True, "result": run_healthcheck_once(check)})
+    try:
+        return jsonify({"ok": True, "result": run_healthcheck_once(check)})
+    except HealthcheckBusy as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
 
 # ---------------------------------------------------------------------------
 # Static content pages

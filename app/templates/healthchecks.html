@@ -5,7 +5,7 @@
   <div>
     <h1>Healthchecks für lokale Clients und Server</h1>
     <p>Prüft Mirror-URLs per HTTP/HTTPS oder FTP sowie die Erreichbarkeit eines Servers per ICMP-Ping.</p>
-    <p class="hint">Vorübergehende Verbindungsfehler werden bis zu dreimal geprüft, mit 1 und 2 Sekunden Pause. Der Timeout gilt je Versuch. Ein Alarm wird erst nach erfolgloser Bestätigung gesendet; Zertifikats- und Konfigurationsfehler werden sofort gemeldet.</p>
+    <p class="hint">Bei vorübergehenden Verbindungsfehlern gibt es bis zu drei Versuche mit 1 und 2 Sekunden Pause. Der Timeout gilt je Versuch. Für Meldungen zählt die gesamte Prüfung als ein Ergebnis.</p>
   </div>
 </div>
 
@@ -43,6 +43,15 @@
           <input type="number" min="1" name="interval_minutes" value="{{ edit_check.interval_minutes if edit_check else 60 }}">
         </div>
       </div>
+      <div class="grid two">
+        <label>Fehler in Folge bis zum Alarm
+          <input type="number" min="1" max="10" name="failure_threshold" value="{{ edit_check.failure_threshold if edit_check else 1 }}" required>
+        </label>
+        <label>Erfolge in Folge bis zur Entwarnung
+          <input type="number" min="1" max="10" name="recovery_threshold" value="{{ edit_check.recovery_threshold if edit_check else 1 }}" required>
+        </label>
+      </div>
+      <p class="hint">Werte von 1 bis 10 gelten auch für manuelle Prüfungen. Bei einem Intervall von 60 Minuten bedeutet 2 eine zusätzliche Stunde bis zur Meldung.</p>
       <p id="healthcheckMethodHint" class="hint"></p>
       <label class="check"><input type="checkbox" name="enabled" {% if not edit_check or edit_check.enabled %}checked{% endif %}> Aktiv</label>
       <label class="check"><input type="checkbox" name="allow_private" {% if edit_check and edit_check.allow_private %}checked{% endif %}> Private oder lokale Zieladresse ausdrücklich erlauben</label>
@@ -91,8 +100,28 @@ repository-server.local
               <span class="badge error">Fehler{% if c.method == 'FTP' %} FTP {{ c.last_status_code or '-' }}{% elif c.method != 'PING' %} {{ c.last_status_code or '-' }}{% endif %}</span>
               {% if c.last_error %}<small class="healthcheck-error" translate="no">{{ c.last_error }}</small>{% endif %}
             {% endif %}
+            {% if c.result_streak and ((not c.last_ok and c.last_notify_state != 'error') or (c.last_ok and c.last_notify_state == 'error')) %}
+              <small><span>Bestätigung ausstehend</span> {{ c.result_streak }}/{{ c.recovery_threshold if c.last_ok else c.failure_threshold }}</small>
+            {% endif %}
           </td>
-          <td data-label="Letzte Prüfung">{{ c.last_check_at or '-' }}</td>
+          <td data-label="Letzte Prüfung">
+            {{ c.last_check_at or '-' }}
+            {% if history.get(c.id) %}
+            <details>
+              <summary>Prüfverlauf</summary>
+              <ol class="healthcheck-history">
+              {% for item in history[c.id] %}
+                <li><time>{{ item.checked_at }}</time>
+                  <span class="badge {{ 'ok' if item.ok else 'error' }}">{{ 'OK' if item.ok else 'Fehler' }}</span>
+                  {{ item.latency_ms }} ms · <span>Versuche</span> {{ item.attempts }}
+                  {% if item.status_code %} · {{ item.status_code }}{% endif %}
+                  {% if item.error %}<small translate="no" class="healthcheck-error">{{ item.error }}</small>{% endif %}
+                </li>
+              {% endfor %}
+              </ol>
+            </details>
+            {% endif %}
+          </td>
           <td data-label="Latenz">{% if c.last_latency_ms is not none %}{{ c.last_latency_ms }} ms{% else %}-{% endif %}</td>
           <td data-label="Aktion" class="actions healthcheck-actions">
             {% if is_admin %}

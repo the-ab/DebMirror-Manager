@@ -1137,6 +1137,24 @@ EXACT_EN.update({
 })
 
 
+EXACT_EN.update({
+    "Bei vorübergehenden Verbindungsfehlern gibt es bis zu drei Versuche mit 1 und 2 Sekunden Pause. Der Timeout gilt je Versuch. Für Meldungen zählt die gesamte Prüfung als ein Ergebnis.": "Transient connection failures get up to three attempts with pauses of 1 and 2 seconds. The timeout applies to each attempt. The entire check counts as one result for notifications.",
+    "Fehler in Folge bis zum Alarm": "Consecutive failures before an alert",
+    "Erfolge in Folge bis zur Entwarnung": "Consecutive successes before recovery",
+    "Werte von 1 bis 10 gelten auch für manuelle Prüfungen. Bei einem Intervall von 60 Minuten bedeutet 2 eine zusätzliche Stunde bis zur Meldung.": "Values from 1 to 10 also apply to manual checks. At a 60-minute interval, choosing 2 delays the notification by one additional hour.",
+    "Diese Prüfung läuft bereits.": "This check is already running.",
+    "Die Prüfung wurde zwischenzeitlich geändert.": "This check was changed while it was running.",
+    "Prüfverlauf": "Check history",
+    "Versuche": "Attempts",
+    "Bestätigung ausstehend": "Awaiting confirmation",
+    "Der rsync-Server lehnt Dry-Runs ab": "The rsync server refuses dry runs",
+    "Dieser Server erlaubt keine Simulation mit --dry-run (-n). Ein normaler Lauf kann trotzdem funktionieren.": "This server disallows simulation with --dry-run (-n). A regular run may still succeed.",
+    "Wähle für den Test einen anderen Server mit Dry-Run-Unterstützung. Ein Echtlauf wird nicht automatisch gestartet.": "Choose a server that supports dry runs for this test. A real sync will never start automatically.",
+    "Job-Thread konnte nicht starten.": "The job thread could not start.",
+    "Zeitabgleich vor dem Start gestoppt.": "Timestamp sync was stopped before it started."
+})
+
+
 def translate_text(value: str, language: str) -> str:
     if normalize_language(language) != "en" or not value:
         return value

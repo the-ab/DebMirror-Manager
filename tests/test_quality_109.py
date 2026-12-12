@@ -187,3 +187,75 @@ def test_starting_stream_and_resume(client):
             assert b"success" in next(stream)
         finally:
             response.close()
+
+
+def check_id(name="test"):
+    with app.db() as con:
+        return con.execute("""INSERT INTO healthchecks(name,url,created_at,updated_at,failure_threshold,recovery_threshold)
+                VALUES (?, 'https://example.invalid/', 'now','now',2,2)""", (name,)).lastrowid
+
+
+def test_confirmations_and_bounded_history(monkeypatch, client):
+    cid = check_id()
+    alerts = []
+    monkeypatch.setattr(app, "notification_settings", lambda: dict(
+        enabled=True, on_healthcheck_error=True, on_healthcheck_recovery=True))
+    monkeypatch.setattr(app, "send_notification", lambda subject, *args, **kwargs: alerts.append(subject))
+    for success in [False, True, False, False, False, True, False, True, True] + [True] * 16:
+        with patch.object(app, "_run_healthcheck_probe", return_value=dict(ok=success, latency_ms=27, error="")):
+            app.run_healthcheck_once(app.get_healthcheck(cid))
+    assert len(alerts) == 2 and "Fehler" in alerts[0] and "wieder erreichbar" in alerts[1]
+    assert len(app.healthcheck_history()[cid]) == 20
+    assert app.healthcheck_history()[cid][0]["latency_ms"] == 27
+    authenticate(client, make_user("monitor"))
+    body = client.get("/healthchecks").get_data(as_text=True)
+    assert "Check history" in body and "Consecutive successes" in body
+    with app.db() as con:
+        con.execute("UPDATE healthchecks SET url='https://other.invalid/' WHERE id=?", (cid,))
+    assert not app.healthcheck_history() and app.get_healthcheck(cid)["last_ok"] is None
+
+
+def test_check_parallelism_and_duplicate_guard(monkeypatch):
+    ids = [check_id(str(i)) for i in range(6)]
+    lock = threading.Lock()
+    ready = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def probe(check, *_args):
+        with lock:
+            calls.append(check["id"])
+            if len(calls) == 4:
+                ready.set()
+        assert release.wait(5)
+        return {"ok": True}
+
+    monkeypatch.setattr(app, "_run_healthcheck_probe", probe)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        monkeypatch.setattr(app, "HEALTHCHECK_POOL", pool)
+        app.healthcheck_scan()
+        try:
+            assert ready.wait(3)
+            app.healthcheck_scan()
+            with pytest.raises(app.HealthcheckBusy):
+                app.run_healthcheck_once(app.get_healthcheck(ids[0]))
+            assert len(calls) == 4
+        finally:
+            release.set()
+    assert sorted(calls) == ids and not app.HEALTHCHECK_RUNNING
+
+
+def test_old_healthcheck_defaults_and_config(monkeypatch):
+    cid = check_id()
+    with app.db() as con:
+        con.execute("DROP TRIGGER reset_changed_healthcheck")
+        for col in ("failure_threshold", "recovery_threshold", "result_streak"):
+            con.execute(f"ALTER TABLE healthchecks DROP COLUMN {col}")
+    app.init_db()
+    old = app.get_healthcheck(cid)
+    assert old["failure_threshold"] == old["recovery_threshold"] == 1
+    monkeypatch.setattr(app, "validate_outbound_url", lambda *args, **kw: None)
+    app.import_config_data({"format": "debmirror-manager-config", "healthchecks": [
+        {**old, "failure_threshold": 3, "recovery_threshold": 2}]}, replace_existing=True)
+    assert app.get_healthcheck(cid)["failure_threshold"] == 3
+    assert app.get_healthcheck(cid)["recovery_threshold"] == 2
