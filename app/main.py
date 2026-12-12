@@ -241,6 +241,16 @@ INTERNAL_JOB_CANCEL_EVENTS_LOCK = threading.Lock()
 SCHEDULER_LOCK = threading.Lock()
 JOB_WORKER_STARTED = False
 JOB_WORKER_LOCK = threading.Lock()
+# The process registry and queue are owned by one threaded Gunicorn worker.
+JOB_TRANSITION_LOCK = threading.RLock()
+
+
+def serialized_job_transition(func):
+    @functools.wraps(func)
+    def locked(*args, **kwargs):
+        with JOB_TRANSITION_LOCK:
+            return func(*args, **kwargs)
+    return locked
 SIZE_CALC_RUNNING: set[str] = set()
 SIZE_CALC_LOCK = threading.Lock()
 PROFILE_SCAN_JOBS: Dict[str, Dict[str, Any]] = {}
@@ -525,6 +535,13 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY(mirror_id) REFERENCES mirrors(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS schedule_dispatches (
+                schedule_id INTEGER NOT NULL REFERENCES job_schedules(id) ON DELETE CASCADE,
+                run_key TEXT NOT NULL,
+                target TEXT NOT NULL,
+                PRIMARY KEY(schedule_id, run_key, target)
             );
 
             CREATE TABLE IF NOT EXISTS mirror_size_cache (
@@ -4113,7 +4130,15 @@ def job_process_umask(job_type: str, script_name: str = "") -> int:
     return JOB_OUTPUT_UMASK
 
 
-def start_script_job(script_name: str, source: str = "manual") -> int:
+def reserve_schedule_target(con, slot: Optional[Tuple[int, str]], target: str) -> None:
+    # Commit the reservation and queued job together, even across a restart.
+    if slot is not None:
+        con.execute("INSERT INTO schedule_dispatches(schedule_id,run_key,target) VALUES (?,?,?)",
+                    (*slot, target))
+
+
+@serialized_job_transition
+def start_script_job(script_name: str, source: str = "manual", *, slot: Optional[Tuple[int, str]] = None) -> int:
     path = safe_user_script_path(script_name)
     reason = user_script_start_block_reason(path.name)
     if reason:
@@ -4126,6 +4151,7 @@ def start_script_job(script_name: str, source: str = "manual") -> int:
     safe_name = secure_filename(path.name) or "user-script"
     log_path = APP_LOG_DIR / f"{local_now().strftime('%Y%m%d-%H%M%S')}-script-{safe_name}.log"
     with db() as con:
+        reserve_schedule_target(con, slot, f"script:{path.name}")
         cur = con.execute(
             """
             INSERT INTO jobs(mirror_id, mirror_name, job_type, script_name, status, dry_run, command, command_json, log_path, started_at, source)
@@ -4557,6 +4583,7 @@ def synchronize_mirror_timestamps(
     return summary
 
 
+@serialized_job_transition
 def start_mirror_time_sync_job(mirror_id: int, source: str = "manual-time-sync") -> int:
     mirror = get_mirror(mirror_id)
     if not mirror:
@@ -4597,7 +4624,8 @@ def start_mirror_time_sync_job(mirror_id: int, source: str = "manual-time-sync")
 # Job execution
 # ---------------------------------------------------------------------------
 
-def start_job(mirror_id: int, dry_run: bool = False, source: str = "manual") -> int:
+@serialized_job_transition
+def start_job(mirror_id: int, dry_run: bool = False, source: str = "manual", *, slot: Optional[Tuple[int, str]] = None) -> int:
     mirror = get_mirror(mirror_id)
     if not mirror:
         raise ValueError("Mirror nicht gefunden.")
@@ -4617,6 +4645,7 @@ def start_job(mirror_id: int, dry_run: bool = False, source: str = "manual") -> 
     log_path = APP_LOG_DIR / f"{local_now().strftime('%Y%m%d-%H%M%S')}-{safe_name}.log"
 
     with db() as con:
+        reserve_schedule_target(con, slot, f"mirror:{mirror_id}")
         cur = con.execute(
             """
             INSERT INTO jobs(mirror_id, mirror_name, status, dry_run, command, command_json, log_path, started_at, source)
@@ -4653,18 +4682,15 @@ def next_queued_jobs() -> List[Dict[str, Any]]:
     capacity = max_parallel_jobs() - active_jobs_count()
     if capacity <= 0:
         return []
-    guard = mirror_storage_guard_info()
+    blocked = int(bool(mirror_storage_guard_info().get("blocked")))
     with db() as con:
-        rows = con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id ASC LIMIT ?", (max(capacity * 5, capacity + 10),)).fetchall()
-    jobs: List[Dict[str, Any]] = []
-    for row in rows:
-        job = row_to_dict(row)
-        if guard.get("blocked") and (job.get("job_type") or "mirror") == "mirror" and int(job.get("dry_run") or 0) == 0:
-            continue
-        jobs.append(job)
-        if len(jobs) >= capacity:
-            break
-    return jobs
+        rows = con.execute(
+            """SELECT * FROM jobs WHERE status='queued'
+               AND (?=0 OR job_type!='mirror' OR dry_run=1)
+               ORDER BY id LIMIT ?""",
+            (blocked, capacity),
+        ).fetchall()
+    return [row_to_dict(row) for row in rows]
 
 
 def command_for_queued_job(job: Dict[str, Any]) -> List[str]:
@@ -4691,19 +4717,27 @@ def job_worker_loop() -> None:
                 if not cmd:
                     with db() as con:
                         con.execute(
-                            "UPDATE jobs SET status='error', finished_at=?, exit_code=?, error_message=? WHERE id=?",
+                            "UPDATE jobs SET status='error', finished_at=?, exit_code=?, error_message=? WHERE id=? AND status='queued'",
                             (now_iso(), 1, "Gespeicherter Befehl konnte nicht gelesen werden.", job["id"]),
                         )
                     continue
                 with db() as con:
-                    con.execute("UPDATE jobs SET status='starting' WHERE id=? AND status='queued'", (job["id"],))
+                    claimed = con.execute("UPDATE jobs SET status='starting' WHERE id=? AND status='queued'", (job["id"],))
+                    if not claimed.rowcount:
+                        continue
                 thread = threading.Thread(
                     target=run_job_thread,
                     args=(int(job["id"]), cmd, Path(job["log_path"]), job.get("source") or "manual"),
                     daemon=True,
                     name=f"debmirror-job-{job['id']}",
                 )
-                thread.start()
+                try:
+                    thread.start()
+                except Exception:
+                    with db() as con:
+                        con.execute("UPDATE jobs SET status='error', finished_at=?, error_message=? WHERE id=? AND status IN ('starting','stopping')",
+                                    (now_iso(), "Job-Thread konnte nicht starten.", job["id"]))
+                    raise
             time.sleep(1)
         except Exception as exc:
             add_event("error", f"Job-Warteschlange Fehler: {exc}")
@@ -4731,24 +4765,29 @@ def run_streamed_process_attempt(
     capture_limit: int = 2_000_000,
 ) -> Tuple[int, str]:
     """Run one external job attempt while streaming and retaining a bounded tail."""
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        universal_newlines=True,
-        start_new_session=True,
-        env=process_env,
-        umask=process_umask,
-    )
-    with RUNNING_PROCESSES_LOCK:
-        RUNNING_PROCESSES[job_id] = proc
-    with db() as con:
-        con.execute(
-            "UPDATE jobs SET status='running', pid=?, started_at=COALESCE(started_at, ?) WHERE id=?",
-            (proc.pid, started_time, job_id),
+    with JOB_TRANSITION_LOCK:
+        with db() as con:
+            row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row or row["status"] not in {"starting", "running"}:
+            return -15, ""
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            universal_newlines=True,
+            start_new_session=True,
+            env=process_env,
+            umask=process_umask,
         )
+        with RUNNING_PROCESSES_LOCK:
+            RUNNING_PROCESSES[job_id] = proc
+        with db() as con:
+            con.execute(
+                "UPDATE jobs SET status='running', pid=?, started_at=COALESCE(started_at, ?) WHERE id=?",
+                (proc.pid, started_time, job_id),
+            )
 
     captured = deque()
     captured_size = 0
@@ -4812,7 +4851,8 @@ def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> 
                 with INTERNAL_JOB_CANCEL_EVENTS_LOCK:
                     INTERNAL_JOB_CANCEL_EVENTS[job_id] = cancel_event
                 with db() as con:
-                    con.execute("UPDATE jobs SET status='running', pid=NULL, started_at=? WHERE id=?", (started_time, job_id))
+                    if not con.execute("UPDATE jobs SET status='running', pid=NULL, started_at=? WHERE id=? AND status='starting'", (started_time, job_id)).rowcount:
+                        raise MirrorTimeSyncCancelled("Zeitabgleich vor dem Start gestoppt.")
                 synchronize_mirror_timestamps(mirror_for_job, log=log, cancel_event=cancel_event)
                 exit_code = 0
                 status = "success"
@@ -4971,19 +5011,23 @@ def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> 
                 add_event("warning", f"Benachrichtigung für Job #{job_id} fehlgeschlagen: {exc}")
 
 def stop_job(job_id: int) -> None:
-    with db() as con:
-        row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if not row:
-            raise ValueError("Job nicht gefunden.")
-        if row["status"] == "queued":
-            con.execute("UPDATE jobs SET status='stopped', finished_at=?, exit_code=?, error_message=? WHERE id=?", (now_iso(), -15, "Job wurde aus der Warteschlange entfernt.", job_id))
-            try:
-                with open(row["log_path"], "a", encoding="utf-8", errors="replace") as log:
-                    log.write(f"[{now_iso()}] Job wurde aus der Warteschlange entfernt.\n")
-            except Exception:
-                pass
-            return
-        con.execute("UPDATE jobs SET status='stopping' WHERE id=?", (job_id,))
+    with JOB_TRANSITION_LOCK:
+        with db() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if not row:
+                raise ValueError("Job nicht gefunden.")
+            if row["status"] == "queued":
+                con.execute("UPDATE jobs SET status='stopped', finished_at=?, exit_code=?, error_message=? WHERE id=?", (now_iso(), -15, "Job wurde aus der Warteschlange entfernt.", job_id))
+                try:
+                    with open(row["log_path"], "a", encoding="utf-8", errors="replace") as log:
+                        log.write(f"[{now_iso()}] Job wurde aus der Warteschlange entfernt.\n")
+                except Exception:
+                    pass
+                return
+            if row["status"] not in {"starting", "running"}:
+                return
+            con.execute("UPDATE jobs SET status='stopping' WHERE id=?", (job_id,))
 
     if (row["job_type"] or "") == "time_sync":
         with INTERNAL_JOB_CANCEL_EVENTS_LOCK:
@@ -4996,17 +5040,8 @@ def stop_job(job_id: int) -> None:
     with RUNNING_PROCESSES_LOCK:
         proc = RUNNING_PROCESSES.get(job_id)
     if not proc:
-        pid = row["pid"]
-        if not pid:
-            return
-        try:
-            os.killpg(int(pid), signal.SIGTERM)
-            time.sleep(JOB_STOP_GRACE_SECONDS)
-            os.killpg(int(pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        # A starting job or pending retry checks the state before spawning.
         return
-
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         try:
@@ -5263,12 +5298,12 @@ def schedule_is_due(schedule: Dict[str, Any], now: dt.datetime) -> Tuple[bool, s
             return False, ""
         if stype == "daily" and now.weekday() not in weekdays:
             return False, ""
-        for time_value in parse_times_list(schedule.get("times") or "22:00"):
+        for time_value in sorted(parse_times_list(schedule.get("times") or "22:00")):
             hour, minute = parse_hhmm(time_value)
             slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             window = dt.timedelta(seconds=max(SCHEDULER_SCAN_SECONDS + 90, 120))
             key = f"{slot.date().isoformat()}T{time_value}"
-            if slot <= now < slot + window and key != last_key:
+            if slot <= now < slot + window and key > last_key:
                 return True, key
         return False, ""
     if stype == "interval":
@@ -5839,6 +5874,40 @@ def auto_size_recalculation_scan() -> None:
         log_webui_exception("auto_size_recalculation_scan", exc)
         add_event("warning", f"Automatische Größenberechnung konnte nicht geprüft werden: {exc}")
 
+def dispatch_schedule(schedule: Dict[str, Any], run_key: str) -> bool:
+    slot = (int(schedule["id"]), run_key)
+    source = f"schedule:{slot[0]}"
+    scripts = schedule.get("job_kind") == "script"
+    if scripts:
+        targets = {f"script:{name}": name for name in script_targets_for_schedule(schedule)}
+    else:
+        targets = {f"mirror:{m['id']}": m["name"] for m in targets_for_schedule(schedule)}
+    with db() as con:
+        dispatched = {row[0] for row in con.execute(
+            "SELECT target FROM schedule_dispatches WHERE schedule_id=? AND run_key=?", slot)}
+    for key, name in targets.items():
+        if key in dispatched:
+            continue
+        try:
+            if scripts:
+                if get_running_job_for_script(name):
+                    continue
+                job_id = start_script_job(name, source=source, slot=slot)
+            else:
+                mirror_id = int(key.split(":", 1)[1])
+                if get_running_job_for_mirror(mirror_id):
+                    continue
+                job_id = start_job(mirror_id, dry_run=bool(schedule["dry_run"]), source=source, slot=slot)
+            dispatched.add(key)
+            add_event("info", f"Zeitplan '{schedule['name']}' hat Job #{job_id} für {name} eingereiht.")
+        except Exception as exc:
+            add_event("error", f"Zeitplan '{schedule['name']}' konnte {name} nicht einreihen: {exc}")
+    # Do not advance a calendar schedule past targets still busy within its window.
+    if schedule["schedule_type"] == "interval":
+        return bool(dispatched)
+    return bool(targets) and targets.keys() <= dispatched
+
+
 def scheduler_scan() -> None:
     if not SCHEDULER_LOCK.acquire(blocking=False):
         return
@@ -5846,43 +5915,30 @@ def scheduler_scan() -> None:
         cleanup_old_jobs_and_logs()
         now = local_now()
 
-        # Neue flexible Zeitplanliste: mehrere Uhrzeiten, globale Zeitpläne und löschbare Einzeleinträge.
-        for schedule in list_job_schedules():
-            due, run_key = schedule_is_due(schedule, now)
-            if not due:
-                continue
-            started_any = False
-            if (schedule.get("job_kind") or "mirror") == "script":
-                for script_name in script_targets_for_schedule(schedule):
-                    try:
-                        safe_user_script_path(script_name)
-                        job_id = start_script_job(script_name, source=f"schedule:{schedule['id']}")
-                        started_any = True
-                        add_event("info", f"Zeitplan '{schedule['name']}' hat Benutzerskript-Job #{job_id} für {script_name} eingereiht.")
-                    except Exception as exc:
-                        add_event("error", f"Zeitplan '{schedule['name']}' konnte Benutzerskript {script_name or '-'} nicht einreihen: {exc}")
-            else:
-                for mirror in targets_for_schedule(schedule):
-                    if get_running_job_for_mirror(mirror["id"]):
-                        continue
-                    try:
-                        job_id = start_job(mirror["id"], dry_run=bool(int(schedule.get("dry_run") or 0)), source=f"schedule:{schedule['id']}")
-                        started_any = True
-                        add_event("info", f"Zeitplan '{schedule['name']}' hat Job #{job_id} für {mirror['name']} eingereiht.")
-                    except Exception as exc:
-                        add_event("error", f"Zeitplan '{schedule['name']}' konnte {mirror['name']} nicht einreihen: {exc}")
-            if started_any:
-                mark_schedule_run(int(schedule["id"]), run_key)
+        schedules = list_job_schedules()
+        profile_ids = {item["mirror_id"] for item in schedules if item["origin"] == "profile"}
+        with db() as con:
+            con.execute("DELETE FROM schedule_dispatches WHERE run_key < ?",
+                        ((now.date() - dt.timedelta(days=2)).isoformat(),))
+        for schedule in schedules:
+            complete = True
+            while True:
+                due, run_key = schedule_is_due(schedule, now)
+                if not due:
+                    break
+                complete = dispatch_schedule(schedule, run_key) and complete
+                if complete:
+                    mark_schedule_run(int(schedule["id"]), run_key)
+                if schedule["schedule_type"] == "interval":
+                    break
+                schedule["last_run_key"] = run_key
 
         # Kompatibilität: alte einfache Profil-Zeitpläne weiter auswerten.
         for mirror in list_mirrors():
-            if not mirror.get("enabled"):
+            mode = mirror.get("schedule_mode") or "manual"
+            if mode == "manual" or not mirror.get("enabled") or mirror["id"] in profile_ids:
                 continue
             if get_running_job_for_mirror(mirror["id"]):
-                continue
-
-            mode = mirror.get("schedule_mode") or "manual"
-            if mode == "manual":
                 continue
 
             due = False
@@ -8746,6 +8802,15 @@ def classify_job_error(log_text: str, exit_code: Optional[int], error_message: s
             "matching_keyrings": matching_keyrings,
         }
 
+    if "configured to refuse --dry-run" in text:
+        return {
+            **empty,
+            "type": "rsync-dry-run",
+            "title": "Der rsync-Server lehnt Dry-Runs ab",
+            "detail": "Dieser Server erlaubt keine Simulation mit --dry-run (-n). Ein normaler Lauf kann trotzdem funktionieren.",
+            "action": "Wähle für den Test einen anderen Server mit Dry-Run-Unterstützung. Ein Echtlauf wird nicht automatisch gestartet.",
+        }
+
     if "rsync error" in text or "connection timed out" in text or "temporary failure" in text or "connection refused" in text:
         return {
             "type": "network",
@@ -8898,7 +8963,7 @@ def job_stream(job_id: int):
                     data = json.dumps({"status": row["status"]})
                     yield f"event: status\ndata: {data}\n\n"
                     last_status = row["status"]
-                if row["status"] not in {"queued", "running", "stopping"}:
+                if row["status"] not in ACTIVE_JOB_STATUSES:
                     # Job- und Logschreiber erhalten kurz Zeit, die letzten Daten zu
                     # persistieren, bevor Dauer und Diagnose an den Browser gehen.
                     time.sleep(1)
