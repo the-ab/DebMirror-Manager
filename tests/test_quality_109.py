@@ -2,7 +2,7 @@
 import datetime as dt
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -50,7 +50,7 @@ def test_storage_guard_filters_before_limit(monkeypatch):
     assert [j["id"] for j in app.next_queued_jobs()] == [dry]
 
 
-def test_stopped_between_selection_and_claim(monkeypatch):
+def test_stopped_between_selection_and_claim():
     jid = job()
     selected = app.next_queued_jobs()
     app.stop_job(jid)

@@ -1,5 +1,14 @@
 # Release Notes
 
+## v1.0.9 (2026-12-12)
+
+- Zeitpläne merken sich bereits eingereihte Ziele. Ein gestoppter Job startet nicht nachträglich. Die Speichersperre lässt zulässige Jobs weiter passieren.
+- Das Dashboard lädt Jobdaten, Zeitpläne und Größen gesammelt. Die englische Ansicht verwendet wiederkehrende Übersetzungen innerhalb einer Antwort erneut.
+- Healthchecks laufen unabhängig vom Scheduler. Fehler und Entwarnungen lassen sich über mehrere Prüfungen bestätigen. Pro Ziel sind die letzten 20 Ergebnisse sichtbar.
+- Das Live-Protokoll bleibt beim Jobstart verbunden, setzt nach einem Verbindungsabbruch am letzten Ereignis fort und begrenzt die Anzeige auf 200.000 Zeichen. Die Logdatei bleibt erhalten.
+- Die Diagnose erkennt, wenn der rsync-Server einen Dry-Run ausdrücklich ablehnt. Ein regulärer Lauf startet dadurch nie automatisch.
+- Gleichzeitige Einstellungsänderungen sind geschützt. Bei Fehlern während der Wiederherstellung setzt die Anwendung Datenbank und geänderte Dateien zurück.
+
 ## v1.0.8 (2026-12-10)
 
 - Debian-glibc-Sicherheitsfix für CVE-2026-136270 in der App für AMD64, ARM64 und ARMv7.

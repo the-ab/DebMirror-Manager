@@ -1,5 +1,14 @@
 # Release Notes
 
+## v1.0.9 (2026-12-12)
+
+- Schedules remember targets already queued for a slot. Stopping a queued job prevents a late start. The storage guard allows eligible jobs through.
+- The dashboard loads job data, schedules and sizes in batches. English pages reuse repeated translations within each response.
+- Health checks run independently of the scheduler. Configure consecutive results for alerts and recovery and review the last 20 results for each target.
+- Live logs stay connected during startup and resume from the last event after a disconnect. The browser keeps up to 200,000 characters while the log file stays intact.
+- Job diagnostics identify explicit rsync dry-run refusals. A regular sync never starts automatically in response.
+- Concurrent settings changes are protected. A failed restore rolls back the database and changed files.
+
 ## v1.0.8 (2026-12-10)
 
 - Rebuild the app for AMD64, ARM64 and ARMv7 with Debian's glibc fix for CVE-2026-136270.
