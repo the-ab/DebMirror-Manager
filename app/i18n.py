@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+from functools import lru_cache
 import re
 from html.parser import HTMLParser
 from typing import Dict, Iterable, List, Tuple
@@ -1136,6 +1137,29 @@ EXACT_EN.update({
 })
 
 
+EXACT_EN.update({
+    "Bei vorübergehenden Verbindungsfehlern gibt es bis zu drei Versuche mit 1 und 2 Sekunden Pause. Der Timeout gilt je Versuch. Für Meldungen zählt die gesamte Prüfung als ein Ergebnis.": "Transient connection failures get up to three attempts with pauses of 1 and 2 seconds. The timeout applies to each attempt. The entire check counts as one result for notifications.",
+    "Fehler in Folge bis zum Alarm": "Consecutive failures before an alert",
+    "Erfolge in Folge bis zur Entwarnung": "Consecutive successes before recovery",
+    "Werte von 1 bis 10 gelten auch für manuelle Prüfungen. Bei einem Intervall von 60 Minuten bedeutet 2 eine zusätzliche Stunde bis zur Meldung.": "Values from 1 to 10 also apply to manual checks. At a 60-minute interval, choosing 2 delays the notification by one additional hour.",
+    "Diese Prüfung läuft bereits.": "This check is already running.",
+    "Die Prüfung wurde zwischenzeitlich geändert.": "This check was changed while it was running.",
+    "Andere Anfragen sind aktiv. Bitte Wiederherstellung später erneut starten.": "Other requests are active. Please try the restore again later.",
+    "Bitte vor der Wiederherstellung laufende und wartende Jobs und Prüfungen abschließen.": "Finish running and queued jobs and checks before restoring.",
+    "Ungültiges Wiederherstellungsziel.": "Invalid restore destination.",
+    "Wiederherstellungsziel enthält symbolische Links.": "The restore destination contains symbolic links.",
+    "Wiederhergestellte Zugangsdaten konnten nicht entschlüsselt werden.": "Restored credentials could not be decrypted.",
+    "Prüfverlauf": "Check history",
+    "Versuche": "Attempts",
+    "Bestätigung ausstehend": "Awaiting confirmation",
+    "Der rsync-Server lehnt Dry-Runs ab": "The rsync server refuses dry runs",
+    "Dieser Server erlaubt keine Simulation mit --dry-run (-n). Ein normaler Lauf kann trotzdem funktionieren.": "This server disallows simulation with --dry-run (-n). A regular run may still succeed.",
+    "Wähle für den Test einen anderen Server mit Dry-Run-Unterstützung. Ein Echtlauf wird nicht automatisch gestartet.": "Choose a server that supports dry runs for this test. A real sync will never start automatically.",
+    "Job-Thread konnte nicht starten.": "The job thread could not start.",
+    "Zeitabgleich vor dem Start gestoppt.": "Timestamp sync was stopped before it started."
+})
+
+
 def translate_text(value: str, language: str) -> str:
     if normalize_language(language) != "en" or not value:
         return value
@@ -1161,6 +1185,8 @@ class _HTMLTranslator(HTMLParser):
     def __init__(self, language: str):
         super().__init__(convert_charrefs=False)
         self.language = language
+        # The cache belongs to one response and never retains text across users.
+        self.translate = lru_cache(maxsize=1024)(translate_text)
         self.parts: List[str] = []
         self.skip_depth = 0
         self.skip_tags: List[str] = []
@@ -1188,7 +1214,7 @@ class _HTMLTranslator(HTMLParser):
         translated_attrs: List[Tuple[str, str | None]] = []
         for name, value in attrs:
             if value is not None and name in self.TRANSLATED_ATTRS and not (self.skip_depth or skip_requested):
-                value = translate_text(value, self.language)
+                value = self.translate(value, self.language)
             if tag == "html" and name == "lang":
                 value = self.language
             translated_attrs.append((name, value))
@@ -1203,7 +1229,7 @@ class _HTMLTranslator(HTMLParser):
         translated_attrs: List[Tuple[str, str | None]] = []
         for name, value in attrs:
             if value is not None and name in self.TRANSLATED_ATTRS and not (self.skip_depth or skip_requested):
-                value = translate_text(value, self.language)
+                value = self.translate(value, self.language)
             translated_attrs.append((name, value))
         self.parts.append(f"<{tag}{self._attrs(translated_attrs)}>")
 
@@ -1214,7 +1240,7 @@ class _HTMLTranslator(HTMLParser):
             self.skip_depth = max(0, self.skip_depth - 1)
 
     def handle_data(self, data: str) -> None:
-        self.parts.append(data if self.skip_depth else translate_text(data, self.language))
+        self.parts.append(data if self.skip_depth else self.translate(data, self.language))
 
     def handle_entityref(self, name: str) -> None:
         self.parts.append(f"&{name};")

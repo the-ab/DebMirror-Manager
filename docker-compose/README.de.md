@@ -14,7 +14,7 @@ docker-compose/
 
 Beide Varianten verwenden `ghcr.io/the-ab/debmirror-manager:${DMM_IMAGE_TAG:-latest}` und benötigen weder den übrigen Projektordner noch einen lokalen Docker-Build.
 
-Docker wählt automatisch das passende Image für Linux AMD64, ARM64 oder ARMv7 (armhf). Die Variante mit Mirror-HTTP verwendet zusätzlich das aktualisierte Image `ghcr.io/the-ab/debmirror-manager:nginx-v1.0.8`.
+Docker wählt automatisch das passende Image für Linux AMD64, ARM64 oder ARMv7 (armhf). Die Variante mit Mirror-HTTP verwendet zusätzlich das aktualisierte Image `ghcr.io/the-ab/debmirror-manager:nginx-v1.0.9`.
 
 ## Welche Variante verwenden?
 
@@ -61,7 +61,7 @@ docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml up -d
 - `DATA_PATH`: dauerhaftes und beschreibbares Hostverzeichnis für Verwaltungsdaten.
 - `MIRROR_PATH`: Hostverzeichnis der Mirror-Daten.
 - `WEBUI_BIND_ADDRESS` und `WEBUI_PORT`: gewünschte Erreichbarkeit der WebUI.
-- `DMM_IMAGE_TAG`: Mit dem mitgelieferten festen Tag `v1.0.8` wird genau dieses Release installiert. Lädt die Stack-Oberfläche die ENV-Datei nicht, diese Variable dort explizit setzen.
+- `DMM_IMAGE_TAG`: Mit dem mitgelieferten festen Tag `v1.0.9` wird genau dieses Release installiert. Lädt die Stack-Oberfläche die ENV-Datei nicht, diese Variable dort explizit setzen.
 - `APP_TIMEZONE`: korrekte IANA-Zeitzone.
 - Bei nginx zusätzlich `MIRROR_HTTP_BIND_ADDRESS` und `MIRROR_HTTP_PORT`.
 - Bei Migration einer bestehenden Installation `APP_SECRET_KEY` **vor dem ersten Start** übernehmen.
@@ -85,7 +85,7 @@ Die Projekt-`.gitignore` erlaubt nur die Vorlagen `.env.example` und `.env.no-ng
 
 | Variable | Standard | Einordnung | Bedeutung |
 |---|---:|---|---|
-| `DMM_IMAGE_TAG` | `v1.0.8` in den ENV-Beispielen | empfohlen | `latest` ist ein separat gepflegter Kanal und kann auf ein älteres Release zeigen. Ohne gesetzten Tag nutzen bestehende Stacks weiterhin `latest`. |
+| `DMM_IMAGE_TAG` | `v1.0.9` in den ENV-Beispielen | empfohlen | `latest` ist ein separat gepflegter Kanal und kann auf ein älteres Release zeigen. Ohne gesetzten Tag nutzen bestehende Stacks weiterhin `latest`. |
 | `COMPOSE_PROFILES` | `mirror-http` | nur Vollvariante | Aktiviert in `compose.yaml` den optionalen nginx-Dienst. Leer lassen, wenn `compose.yaml` ohne nginx gestartet werden soll. In der No-nginx-Variante nicht vorhanden. |
 | `WEBUI_BIND_ADDRESS` | `0.0.0.0` | prüfen/anpassen | Host-Adresse, an die der WebUI-Port gebunden wird. Für rein lokalen Zugriff z. B. `127.0.0.1`; für Netzwerkzugriff `0.0.0.0` oder eine konkrete Host-IP. |
 | `WEBUI_PORT` | `8111` | prüfen/anpassen | Extern erreichbarer TCP-Port der WebUI. |

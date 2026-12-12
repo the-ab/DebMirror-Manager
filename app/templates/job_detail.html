@@ -44,6 +44,7 @@
   const finishedAt = document.getElementById('finished-at');
   const duration = document.getElementById('duration');
   let userPinnedBottom = true;
+  let visibleChars = log.textContent.length;
 
   log.addEventListener('scroll', function() {
     userPinnedBottom = (log.scrollHeight - log.scrollTop - log.clientHeight) < 24;
@@ -52,7 +53,17 @@
   const source = new EventSource("{{ url_for('job_stream', job_id=job.id, offset=log_size|default(0)) }}");
   source.addEventListener('log', function(event) {
     const data = JSON.parse(event.data);
-    log.textContent += data.chunk;
+    // Retain a bounded live view. The complete file stays on disk.
+    log.append(document.createTextNode(data.chunk));
+    visibleChars += data.chunk.length;
+    const maxChars = 200000;
+    while (log.firstChild && visibleChars > maxChars) {
+      const first = log.firstChild;
+      const excess = visibleChars - maxChars;
+      visibleChars -= Math.min(first.length, excess);
+      if (first.length <= excess) first.remove();
+      else first.deleteData(0, excess);
+    }
     if (userPinnedBottom) log.scrollTop = log.scrollHeight;
     if (data.status) status.textContent = data.status;
   });

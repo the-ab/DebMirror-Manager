@@ -5,6 +5,7 @@ import base64
 from collections import deque
 import concurrent.futures
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import csv
 import datetime as dt
 import functools
@@ -46,6 +47,7 @@ except Exception:  # pragma: no cover
 
 from flask import (
     Flask,
+    has_request_context,
     Response,
     abort,
     g,
@@ -241,6 +243,20 @@ INTERNAL_JOB_CANCEL_EVENTS_LOCK = threading.Lock()
 SCHEDULER_LOCK = threading.Lock()
 JOB_WORKER_STARTED = False
 JOB_WORKER_LOCK = threading.Lock()
+# The process registry and queue are owned by one threaded Gunicorn worker.
+JOB_TRANSITION_LOCK = threading.RLock()
+# All settings writers run inside the single application process.
+SETTINGS_LOCK = threading.RLock()
+
+
+def serialized_job_transition(func):
+    @functools.wraps(func)
+    def locked(*args, **kwargs):
+        with JOB_TRANSITION_LOCK:
+            return func(*args, **kwargs)
+    return locked
+
+
 SIZE_CALC_RUNNING: set[str] = set()
 SIZE_CALC_LOCK = threading.Lock()
 PROFILE_SCAN_JOBS: Dict[str, Dict[str, Any]] = {}
@@ -360,8 +376,16 @@ def is_scheduled_job_source(source: str) -> bool:
 # Database
 # ---------------------------------------------------------------------------
 
+_RESTORE_DB = ContextVar("restore_db", default=None)
+
+
 @contextmanager
 def db() -> Iterator[sqlite3.Connection]:
+    # Nested configuration imports and event writes join the restore transaction.
+    existing = _RESTORE_DB.get()
+    if existing is not None:
+        yield existing
+        return
     # SQLite wird von WebUI, Scheduler und laufenden Job-Threads parallel genutzt.
     # Ein großzügiger Busy-Timeout verhindert "database is locked" bei kurzen
     # Schreibkollisionen, ohne die Anwendung unnötig komplex zu machen.
@@ -527,6 +551,13 @@ def init_db() -> None:
                 FOREIGN KEY(mirror_id) REFERENCES mirrors(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS schedule_dispatches (
+                schedule_id INTEGER NOT NULL REFERENCES job_schedules(id) ON DELETE CASCADE,
+                run_key TEXT NOT NULL,
+                target TEXT NOT NULL,
+                PRIMARY KEY(schedule_id, run_key, target)
+            );
+
             CREATE TABLE IF NOT EXISTS mirror_size_cache (
                 path TEXT PRIMARY KEY,
                 bytes INTEGER DEFAULT NULL,
@@ -560,6 +591,24 @@ def init_db() -> None:
             con.execute("ALTER TABLE api_tokens ADD COLUMN last_used_ip TEXT DEFAULT ''")
 
         health_columns = {row["name"] for row in con.execute("PRAGMA table_info(healthchecks)").fetchall()}
+        for column, default in (("failure_threshold", 1), ("recovery_threshold", 1), ("result_streak", 0)):
+            if column not in health_columns:
+                con.execute(f"ALTER TABLE healthchecks ADD COLUMN {column} INTEGER NOT NULL DEFAULT {default}")
+        con.execute("""CREATE TABLE IF NOT EXISTS healthcheck_history (
+            id INTEGER PRIMARY KEY,
+            check_id INTEGER NOT NULL REFERENCES healthchecks(id) ON DELETE CASCADE,
+            checked_at TEXT NOT NULL, ok INTEGER NOT NULL, status_code INTEGER,
+            latency_ms INTEGER NOT NULL, attempts INTEGER NOT NULL, error TEXT NOT NULL
+        )""")
+        con.execute("CREATE INDEX IF NOT EXISTS history_by_check ON healthcheck_history(check_id,id)")
+        con.execute("""CREATE TRIGGER IF NOT EXISTS reset_changed_healthcheck
+            AFTER UPDATE OF url,method,expected_status ON healthchecks
+            WHEN NEW.url != OLD.url OR NEW.method != OLD.method OR NEW.expected_status != OLD.expected_status
+            BEGIN
+                DELETE FROM healthcheck_history WHERE check_id=NEW.id;
+                UPDATE healthchecks SET last_check_at='', last_ok=NULL, last_status_code=NULL,
+                    last_latency_ms=NULL, last_error='', last_notify_state='', result_streak=0 WHERE id=NEW.id;
+            END""")
         if "allow_private" not in health_columns:
             con.execute("ALTER TABLE healthchecks ADD COLUMN allow_private INTEGER NOT NULL DEFAULT 0")
             # Vorhandene lokale Healthchecks werden als bewusst konfiguriert
@@ -845,6 +894,8 @@ def load_settings() -> Dict[str, Any]:
 
 
 def save_settings(settings: Dict[str, Any]) -> None:
+    # Callers changing existing values hold SETTINGS_LOCK from read to write.
+    # Whole-file replacement itself remains atomic with independent staging files.
     APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
     # Each writer owns its staging file. A shared settings.tmp can be renamed
@@ -1011,10 +1062,11 @@ def dashboard_layout_settings() -> Dict[str, Any]:
 
 def save_dashboard_layout_settings(layout: Any) -> Dict[str, Any]:
     cleaned = sanitize_dashboard_layout(layout)
-    settings = load_settings()
-    settings["dashboard_layout"] = cleaned
-    settings["dashboard_layout_updated_at"] = now_iso()
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        settings["dashboard_layout"] = cleaned
+        settings["dashboard_layout_updated_at"] = now_iso()
+        save_settings(settings)
     return cleaned
 
 
@@ -1156,39 +1208,40 @@ def migrate_notification_secret_storage() -> None:
     full backups include that key and restore it together with settings.json.
     """
     try:
-        settings = load_settings()
-        changed = False
-        notify = settings.get("notify")
-        if isinstance(notify, dict):
-            for field in SECRET_FIELDS:
-                value = str(notify.get(field) or "")
-                if not value or value.startswith(SECRET_PREFIX):
-                    continue
-                plain = decrypt_secret(value) if value.startswith(LEGACY_SECRET_PREFIX) else value
-                if plain:
-                    notify[field] = encrypt_secret(plain)
-                    changed = True
-                elif value.startswith(LEGACY_SECRET_PREFIX):
-                    log_webui_exception(
-                        "migrate notification secret",
-                        RuntimeError(f"Legacy-Geheimwert {field} konnte nicht entschlüsselt werden."),
-                    )
-        # Once the users table exists, legacy single-admin values are no longer
-        # needed in settings.json. The username in SQLite remains visible because
-        # it is the login identifier; passwords are stored only as hashes.
-        if settings.get("admin_username") or settings.get("admin_password_hash"):
-            try:
-                if user_count() > 0:
-                    settings.pop("admin_username", None)
-                    settings.pop("admin_password_hash", None)
-                    settings["legacy_auth_cleaned_at"] = now_iso()
-                    changed = True
-            except Exception:
-                pass
-        if changed:
-            settings["notification_secret_storage_version"] = 2
-            settings["notification_secret_storage_updated_at"] = now_iso()
-            save_settings(settings)
+        with SETTINGS_LOCK:
+            settings = load_settings()
+            changed = False
+            notify = settings.get("notify")
+            if isinstance(notify, dict):
+                for field in SECRET_FIELDS:
+                    value = str(notify.get(field) or "")
+                    if not value or value.startswith(SECRET_PREFIX):
+                        continue
+                    plain = decrypt_secret(value) if value.startswith(LEGACY_SECRET_PREFIX) else value
+                    if plain:
+                        notify[field] = encrypt_secret(plain)
+                        changed = True
+                    elif value.startswith(LEGACY_SECRET_PREFIX):
+                        log_webui_exception(
+                            "migrate notification secret",
+                            RuntimeError(f"Legacy-Geheimwert {field} konnte nicht entschlüsselt werden."),
+                        )
+            # Once the users table exists, legacy single-admin values are no longer
+            # needed in settings.json. The username in SQLite remains visible because
+            # it is the login identifier; passwords are stored only as hashes.
+            if settings.get("admin_username") or settings.get("admin_password_hash"):
+                try:
+                    if user_count() > 0:
+                        settings.pop("admin_username", None)
+                        settings.pop("admin_password_hash", None)
+                        settings["legacy_auth_cleaned_at"] = now_iso()
+                        changed = True
+                except Exception:
+                    pass
+            if changed:
+                settings["notification_secret_storage_version"] = 2
+                settings["notification_secret_storage_updated_at"] = now_iso()
+                save_settings(settings)
     except Exception as exc:
         log_webui_exception("migrate_notification_secret_storage", exc)
 
@@ -1212,16 +1265,17 @@ def job_retention_days() -> int:
 
 
 def log_retention_days() -> int:
-    settings = load_settings()
-    if "log_retention_days" not in settings:
-        try:
-            inherited = int(settings.get("job_retention_days", DEFAULT_LOG_RETENTION_DAYS))
-        except Exception:
-            inherited = DEFAULT_LOG_RETENTION_DAYS
-        inherited = max(1, min(3660, inherited))
-        settings["log_retention_days"] = inherited
-        save_settings(settings)
-        return inherited
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        if "log_retention_days" not in settings:
+            try:
+                inherited = int(settings.get("job_retention_days", DEFAULT_LOG_RETENTION_DAYS))
+            except Exception:
+                inherited = DEFAULT_LOG_RETENTION_DAYS
+            inherited = max(1, min(3660, inherited))
+            settings["log_retention_days"] = inherited
+            save_settings(settings)
+            return inherited
     return get_int_setting("log_retention_days", DEFAULT_LOG_RETENTION_DAYS, 1, 3660)
 
 
@@ -1356,19 +1410,21 @@ def update_check_scan(force: bool = False, allow_disabled: bool = False) -> Dict
             if parsed is None:
                 raise ValueError(f"GitHub-Release enthält einen ungültigen Versions-Tag: {tag or '-'}")
             version = ".".join(str(part) for part in parsed)
-            settings = load_settings()
-            settings.update({
-                "update_check_latest_tag": tag,
-                "update_check_latest_version": version,
-                "update_check_last_checked_at": checked_at,
-                "update_check_last_error": "",
-            })
-            save_settings(settings)
+            with SETTINGS_LOCK:
+                settings = load_settings()
+                settings.update({
+                    "update_check_latest_tag": tag,
+                    "update_check_latest_version": version,
+                    "update_check_last_checked_at": checked_at,
+                    "update_check_last_error": "",
+                })
+                save_settings(settings)
         except Exception as exc:
-            settings = load_settings()
-            settings["update_check_last_checked_at"] = checked_at
-            settings["update_check_last_error"] = str(exc)[:500]
-            save_settings(settings)
+            with SETTINGS_LOCK:
+                settings = load_settings()
+                settings["update_check_last_checked_at"] = checked_at
+                settings["update_check_last_error"] = str(exc)[:500]
+                save_settings(settings)
             log_webui_exception("GitHub update check", exc)
         return update_check_status()
     finally:
@@ -1411,10 +1467,11 @@ def mirror_storage_guard_info() -> Dict[str, Any]:
 
 
 def save_app_setting_values(values: Dict[str, Any]) -> None:
-    settings = load_settings()
-    settings.update(values)
-    settings["settings_updated_at"] = now_iso()
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        settings.update(values)
+        settings["settings_updated_at"] = now_iso()
+        save_settings(settings)
 
 
 def hash_password(password: str) -> str:
@@ -1577,11 +1634,12 @@ def ensure_initial_user_from_legacy_config() -> None:
                 "INSERT OR IGNORE INTO users(username, password_hash, role, enabled, created_at, updated_at, session_version, language, appearance) VALUES (?, ?, 'admin', 1, ?, ?, 1, 'de', ?)",
                 (cfg["username"], migrated_hash, now_iso(), now_iso(), normalize_appearance(load_settings().get("appearance"), "light")),
             )
-        settings = load_settings()
-        settings.pop("admin_username", None)
-        settings.pop("admin_password_hash", None)
-        settings["legacy_auth_migrated_at"] = now_iso()
-        save_settings(settings)
+        with SETTINGS_LOCK:
+            settings = load_settings()
+            settings.pop("admin_username", None)
+            settings.pop("admin_password_hash", None)
+            settings["legacy_auth_migrated_at"] = now_iso()
+            save_settings(settings)
     except Exception:
         pass
 
@@ -2024,6 +2082,30 @@ def csrf_token() -> str:
     return token
 
 
+_REQUEST_GATE = threading.Lock()
+_ACTIVE_REQUESTS = 0
+_RESTORING = False
+
+
+@app.before_request
+def register_request():
+    global _ACTIVE_REQUESTS
+    with _REQUEST_GATE:
+        if _RESTORING:
+            return Response("Restore in progress", status=503, mimetype="text/plain",
+                            headers={"Retry-After": "5"})
+        _ACTIVE_REQUESTS += 1
+        g.registered_request = True
+
+
+@app.teardown_request
+def unregister_request(_error):
+    global _ACTIVE_REQUESTS
+    if g.pop("registered_request", False):
+        with _REQUEST_GATE:
+            _ACTIVE_REQUESTS -= 1
+
+
 @app.before_request
 def enforce_request_security():
     if app.config.get("SESSION_COOKIE_SECURE") and not request.is_secure:
@@ -2146,11 +2228,12 @@ def setup():
             user = get_user_by_username(username)
             if not user:
                 raise RuntimeError("Der neue Administrator konnte nicht geladen werden.")
-            settings = load_settings()
-            settings.pop("admin_username", None)
-            settings.pop("admin_password_hash", None)
-            settings["auth_updated_at"] = now_iso()
-            save_settings(settings)
+            with SETTINGS_LOCK:
+                settings = load_settings()
+                settings.pop("admin_username", None)
+                settings.pop("admin_password_hash", None)
+                settings["auth_updated_at"] = now_iso()
+                save_settings(settings)
             establish_user_session(user)
             add_event("info", f"Admin-Zugang über Ersteinrichtung gesetzt: {username} von {client_ip()}.")
             flash("Admin-Zugang wurde eingerichtet.", "success")
@@ -3076,6 +3159,65 @@ def get_mirror(mirror_id: int) -> Optional[Dict[str, Any]]:
         return row_to_dict(row) if row else None
 
 
+# Only read-only overview routes install this snapshot. Worker and write
+# paths always check live job state, even in concurrent requests.
+_OVERVIEW: ContextVar = ContextVar("overview", default=None)
+
+
+def overview_data():
+    latest, active, changes = {}, {}, {}
+    with db() as con:
+        con.execute("BEGIN")
+        for row in con.execute("""
+            SELECT * FROM jobs WHERE id IN (
+                SELECT MAX(id) FROM jobs WHERE mirror_id IS NOT NULL GROUP BY mirror_id
+                UNION SELECT MAX(id) FROM jobs WHERE job_type='script' GROUP BY script_name
+            )"""):
+            if row["mirror_id"] is not None:
+                latest[row["mirror_id"]] = dict(row)
+            if row["job_type"] == "script":
+                latest[row["script_name"]] = dict(row)
+        for row in con.execute("""
+            SELECT * FROM jobs WHERE status IN ('queued','starting','running','stopping') ORDER BY id"""):
+            key = row["script_name"] if row["job_type"] == "script" else row["mirror_id"]
+            active[key] = dict(row)
+        for row in con.execute("""
+            SELECT job_type, mirror_id, script_name, MAX(finished_at) AS changed
+            FROM jobs WHERE job_type IN ('mirror','script') AND dry_run=0 AND finished_at IS NOT NULL
+              AND (status='success' OR (status IN ('error','stopped') AND pid IS NOT NULL))
+            GROUP BY job_type, CASE WHEN job_type='script' THEN script_name ELSE mirror_id END"""):
+            key = row["script_name"] if row["job_type"] == "script" else row["mirror_id"]
+            changes[key] = row["changed"]
+        sizes = {r["path"]: dict(r) for r in con.execute("SELECT * FROM mirror_size_cache")}
+        schedules = {r["id"]: dict(r) for r in con.execute("""
+            SELECT * FROM job_schedules ORDER BY name COLLATE NOCASE""")}
+    mirrors, scripts = {}, {}
+    for item in schedules.values():
+        if not item["enabled"]:
+            continue
+        if item["job_kind"] == "mirror":
+            mirrors.setdefault(item["mirror_id"], []).append(item)
+        elif item["job_kind"] == "script":
+            selection = item["script_selection"]
+            names = (split_script_names(item["script_names"]) if selection == "selected"
+                     else [None if selection == "all" else item["script_name"]])
+            for name in names:
+                scripts.setdefault((selection, name), []).append(item)
+    return dict(latest=latest, active=active, changes=changes, sizes=sizes,
+                schedules=schedules, mirrors=mirrors, scripts=scripts)
+
+
+def with_overview(view):
+    @functools.wraps(view)
+    def wrapped(*args, **kwargs):
+        token = _OVERVIEW.set(overview_data())
+        try:
+            return view(*args, **kwargs)
+        finally:
+            _OVERVIEW.reset(token)
+    return wrapped
+
+
 def list_mirrors() -> List[Dict[str, Any]]:
     with db() as con:
         rows = con.execute("SELECT * FROM mirrors ORDER BY name COLLATE NOCASE").fetchall()
@@ -3083,6 +3225,9 @@ def list_mirrors() -> List[Dict[str, Any]]:
 
 
 def get_last_job(mirror_id: int) -> Optional[Dict[str, Any]]:
+    if (overview := _OVERVIEW.get()) is not None:
+        row = overview["latest"].get(mirror_id)
+        return dict(row) if row else None
     with db() as con:
         row = con.execute(
             "SELECT * FROM jobs WHERE mirror_id=? ORDER BY id DESC LIMIT 1", (mirror_id,)
@@ -3091,6 +3236,9 @@ def get_last_job(mirror_id: int) -> Optional[Dict[str, Any]]:
 
 
 def get_running_job_for_mirror(mirror_id: int) -> Optional[Dict[str, Any]]:
+    if (overview := _OVERVIEW.get()) is not None:
+        row = overview["active"].get(mirror_id)
+        return dict(row) if row else None
     with db() as con:
         row = con.execute(
             "SELECT * FROM jobs WHERE mirror_id=? AND status IN ('queued','starting','running','stopping') ORDER BY id DESC LIMIT 1",
@@ -3103,6 +3251,9 @@ def get_last_job_for_script(script_name: str) -> Optional[Dict[str, Any]]:
     script_name = (script_name or "").strip()
     if not script_name:
         return None
+    if (overview := _OVERVIEW.get()) is not None:
+        row = overview["latest"].get(script_name)
+        return dict(row) if row else None
     with db() as con:
         row = con.execute(
             "SELECT * FROM jobs WHERE job_type='script' AND script_name=? ORDER BY id DESC LIMIT 1",
@@ -3120,6 +3271,9 @@ def latest_size_changing_job_finished_at(*, mirror_id: Optional[int] = None, scr
     """
     if mirror_id is None and not (script_name or "").strip():
         return ""
+    if (overview := _OVERVIEW.get()) is not None:
+        key = mirror_id if mirror_id is not None else script_name.strip()
+        return overview["changes"].get(key, "")
     where = ["dry_run=0", "finished_at IS NOT NULL"]
     params: List[Any] = []
     if mirror_id is not None:
@@ -3143,6 +3297,9 @@ def get_running_job_for_script(script_name: str) -> Optional[Dict[str, Any]]:
     script_name = (script_name or "").strip()
     if not script_name:
         return None
+    if (overview := _OVERVIEW.get()) is not None:
+        row = overview["active"].get(script_name)
+        return dict(row) if row else None
     with db() as con:
         row = con.execute(
             "SELECT * FROM jobs WHERE job_type='script' AND script_name=? AND status IN ('queued','starting','running','stopping') ORDER BY id DESC LIMIT 1",
@@ -3505,7 +3662,8 @@ def cached_path_size_info(
     if not exists_now:
         return {"exists": False, "bytes": 0, "size_h": "0 B", "files": None, "dirs": None, "error": "Pfad existiert noch nicht.", "status": "missing", "calculated_at": "", "started_at": ""}
 
-    row = _size_cache_row(path_value)
+    overview = _OVERVIEW.get()
+    row = overview["sizes"].get(path_value) if overview is not None else _size_cache_row(path_value)
     cache_expired = True
     if row and row.get("calculated_at"):
         try:
@@ -3516,8 +3674,8 @@ def cached_path_size_info(
     if force_refresh or (auto_refresh and (not row or cache_expired)):
         request_size_calculation(path_value, force=force_refresh)
 
-    # Nach dem Anstoß erneut lesen, damit 'calculating' sofort sichtbar wird.
-    row = _size_cache_row(path_value) or row
+        # Only a refresh needs a second read.
+        row = _size_cache_row(path_value) or row
     if row and row.get("bytes") is not None:
         error = str(row.get("error") or "")
         status = str(row.get("status") or "ok")
@@ -3988,19 +4146,20 @@ def get_user_script_target(script_name: str) -> str:
 
 def set_user_script_target(script_name: str, target_path: str) -> None:
     safe_user_script_path(script_name)
-    settings = load_settings()
-    targets = settings.get("user_script_targets") or {}
-    if not isinstance(targets, dict):
-        targets = {}
-    cleaned = (target_path or "").strip()
-    if cleaned:
-        cleaned = normalize_target_path(cleaned)
-        targets[script_name] = cleaned
-    else:
-        targets.pop(script_name, None)
-    settings["user_script_targets"] = targets
-    settings["user_script_targets_updated_at"] = now_iso()
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        targets = settings.get("user_script_targets") or {}
+        if not isinstance(targets, dict):
+            targets = {}
+        cleaned = (target_path or "").strip()
+        if cleaned:
+            cleaned = normalize_target_path(cleaned)
+            targets[script_name] = cleaned
+        else:
+            targets.pop(script_name, None)
+        settings["user_script_targets"] = targets
+        settings["user_script_targets_updated_at"] = now_iso()
+        save_settings(settings)
 
 
 def user_script_enabled_map() -> Dict[str, bool]:
@@ -4024,14 +4183,15 @@ def set_user_script_enabled(script_name: str, enabled: bool, *, require_existing
     script_name = (script_name or "").strip()
     if not script_name or not SCRIPT_NAME_RE.match(script_name):
         raise ValueError("Ungültiger Skriptname.")
-    settings = load_settings()
-    enabled_map = settings.get("user_script_enabled") or {}
-    if not isinstance(enabled_map, dict):
-        enabled_map = {}
-    enabled_map[script_name] = 1 if enabled else 0
-    settings["user_script_enabled"] = enabled_map
-    settings["user_script_enabled_updated_at"] = now_iso()
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        enabled_map = settings.get("user_script_enabled") or {}
+        if not isinstance(enabled_map, dict):
+            enabled_map = {}
+        enabled_map[script_name] = 1 if enabled else 0
+        settings["user_script_enabled"] = enabled_map
+        settings["user_script_enabled_updated_at"] = now_iso()
+        save_settings(settings)
 
 
 def list_user_scripts() -> List[Dict[str, Any]]:
@@ -4113,7 +4273,15 @@ def job_process_umask(job_type: str, script_name: str = "") -> int:
     return JOB_OUTPUT_UMASK
 
 
-def start_script_job(script_name: str, source: str = "manual") -> int:
+def reserve_schedule_target(con, slot: Optional[Tuple[int, str]], target: str) -> None:
+    # Commit the reservation and queued job together, even across a restart.
+    if slot is not None:
+        con.execute("INSERT INTO schedule_dispatches(schedule_id,run_key,target) VALUES (?,?,?)",
+                    (*slot, target))
+
+
+@serialized_job_transition
+def start_script_job(script_name: str, source: str = "manual", *, slot: Optional[Tuple[int, str]] = None) -> int:
     path = safe_user_script_path(script_name)
     reason = user_script_start_block_reason(path.name)
     if reason:
@@ -4126,6 +4294,7 @@ def start_script_job(script_name: str, source: str = "manual") -> int:
     safe_name = secure_filename(path.name) or "user-script"
     log_path = APP_LOG_DIR / f"{local_now().strftime('%Y%m%d-%H%M%S')}-script-{safe_name}.log"
     with db() as con:
+        reserve_schedule_target(con, slot, f"script:{path.name}")
         cur = con.execute(
             """
             INSERT INTO jobs(mirror_id, mirror_name, job_type, script_name, status, dry_run, command, command_json, log_path, started_at, source)
@@ -4557,6 +4726,7 @@ def synchronize_mirror_timestamps(
     return summary
 
 
+@serialized_job_transition
 def start_mirror_time_sync_job(mirror_id: int, source: str = "manual-time-sync") -> int:
     mirror = get_mirror(mirror_id)
     if not mirror:
@@ -4597,7 +4767,8 @@ def start_mirror_time_sync_job(mirror_id: int, source: str = "manual-time-sync")
 # Job execution
 # ---------------------------------------------------------------------------
 
-def start_job(mirror_id: int, dry_run: bool = False, source: str = "manual") -> int:
+@serialized_job_transition
+def start_job(mirror_id: int, dry_run: bool = False, source: str = "manual", *, slot: Optional[Tuple[int, str]] = None) -> int:
     mirror = get_mirror(mirror_id)
     if not mirror:
         raise ValueError("Mirror nicht gefunden.")
@@ -4617,6 +4788,7 @@ def start_job(mirror_id: int, dry_run: bool = False, source: str = "manual") -> 
     log_path = APP_LOG_DIR / f"{local_now().strftime('%Y%m%d-%H%M%S')}-{safe_name}.log"
 
     with db() as con:
+        reserve_schedule_target(con, slot, f"mirror:{mirror_id}")
         cur = con.execute(
             """
             INSERT INTO jobs(mirror_id, mirror_name, status, dry_run, command, command_json, log_path, started_at, source)
@@ -4653,18 +4825,15 @@ def next_queued_jobs() -> List[Dict[str, Any]]:
     capacity = max_parallel_jobs() - active_jobs_count()
     if capacity <= 0:
         return []
-    guard = mirror_storage_guard_info()
+    blocked = int(bool(mirror_storage_guard_info().get("blocked")))
     with db() as con:
-        rows = con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id ASC LIMIT ?", (max(capacity * 5, capacity + 10),)).fetchall()
-    jobs: List[Dict[str, Any]] = []
-    for row in rows:
-        job = row_to_dict(row)
-        if guard.get("blocked") and (job.get("job_type") or "mirror") == "mirror" and int(job.get("dry_run") or 0) == 0:
-            continue
-        jobs.append(job)
-        if len(jobs) >= capacity:
-            break
-    return jobs
+        rows = con.execute(
+            """SELECT * FROM jobs WHERE status='queued'
+               AND (?=0 OR job_type!='mirror' OR dry_run=1)
+               ORDER BY id LIMIT ?""",
+            (blocked, capacity),
+        ).fetchall()
+    return [row_to_dict(row) for row in rows]
 
 
 def command_for_queued_job(job: Dict[str, Any]) -> List[str]:
@@ -4691,19 +4860,27 @@ def job_worker_loop() -> None:
                 if not cmd:
                     with db() as con:
                         con.execute(
-                            "UPDATE jobs SET status='error', finished_at=?, exit_code=?, error_message=? WHERE id=?",
+                            "UPDATE jobs SET status='error', finished_at=?, exit_code=?, error_message=? WHERE id=? AND status='queued'",
                             (now_iso(), 1, "Gespeicherter Befehl konnte nicht gelesen werden.", job["id"]),
                         )
                     continue
                 with db() as con:
-                    con.execute("UPDATE jobs SET status='starting' WHERE id=? AND status='queued'", (job["id"],))
+                    claimed = con.execute("UPDATE jobs SET status='starting' WHERE id=? AND status='queued'", (job["id"],))
+                    if not claimed.rowcount:
+                        continue
                 thread = threading.Thread(
                     target=run_job_thread,
                     args=(int(job["id"]), cmd, Path(job["log_path"]), job.get("source") or "manual"),
                     daemon=True,
                     name=f"debmirror-job-{job['id']}",
                 )
-                thread.start()
+                try:
+                    thread.start()
+                except Exception:
+                    with db() as con:
+                        con.execute("UPDATE jobs SET status='error', finished_at=?, error_message=? WHERE id=? AND status IN ('starting','stopping')",
+                                    (now_iso(), "Job-Thread konnte nicht starten.", job["id"]))
+                    raise
             time.sleep(1)
         except Exception as exc:
             add_event("error", f"Job-Warteschlange Fehler: {exc}")
@@ -4731,24 +4908,29 @@ def run_streamed_process_attempt(
     capture_limit: int = 2_000_000,
 ) -> Tuple[int, str]:
     """Run one external job attempt while streaming and retaining a bounded tail."""
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        universal_newlines=True,
-        start_new_session=True,
-        env=process_env,
-        umask=process_umask,
-    )
-    with RUNNING_PROCESSES_LOCK:
-        RUNNING_PROCESSES[job_id] = proc
-    with db() as con:
-        con.execute(
-            "UPDATE jobs SET status='running', pid=?, started_at=COALESCE(started_at, ?) WHERE id=?",
-            (proc.pid, started_time, job_id),
+    with JOB_TRANSITION_LOCK:
+        with db() as con:
+            row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row or row["status"] not in {"starting", "running"}:
+            return -15, ""
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            universal_newlines=True,
+            start_new_session=True,
+            env=process_env,
+            umask=process_umask,
         )
+        with RUNNING_PROCESSES_LOCK:
+            RUNNING_PROCESSES[job_id] = proc
+        with db() as con:
+            con.execute(
+                "UPDATE jobs SET status='running', pid=?, started_at=COALESCE(started_at, ?) WHERE id=?",
+                (proc.pid, started_time, job_id),
+            )
 
     captured = deque()
     captured_size = 0
@@ -4812,7 +4994,8 @@ def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> 
                 with INTERNAL_JOB_CANCEL_EVENTS_LOCK:
                     INTERNAL_JOB_CANCEL_EVENTS[job_id] = cancel_event
                 with db() as con:
-                    con.execute("UPDATE jobs SET status='running', pid=NULL, started_at=? WHERE id=?", (started_time, job_id))
+                    if not con.execute("UPDATE jobs SET status='running', pid=NULL, started_at=? WHERE id=? AND status='starting'", (started_time, job_id)).rowcount:
+                        raise MirrorTimeSyncCancelled("Zeitabgleich vor dem Start gestoppt.")
                 synchronize_mirror_timestamps(mirror_for_job, log=log, cancel_event=cancel_event)
                 exit_code = 0
                 status = "success"
@@ -4971,19 +5154,23 @@ def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> 
                 add_event("warning", f"Benachrichtigung für Job #{job_id} fehlgeschlagen: {exc}")
 
 def stop_job(job_id: int) -> None:
-    with db() as con:
-        row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if not row:
-            raise ValueError("Job nicht gefunden.")
-        if row["status"] == "queued":
-            con.execute("UPDATE jobs SET status='stopped', finished_at=?, exit_code=?, error_message=? WHERE id=?", (now_iso(), -15, "Job wurde aus der Warteschlange entfernt.", job_id))
-            try:
-                with open(row["log_path"], "a", encoding="utf-8", errors="replace") as log:
-                    log.write(f"[{now_iso()}] Job wurde aus der Warteschlange entfernt.\n")
-            except Exception:
-                pass
-            return
-        con.execute("UPDATE jobs SET status='stopping' WHERE id=?", (job_id,))
+    with JOB_TRANSITION_LOCK:
+        with db() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if not row:
+                raise ValueError("Job nicht gefunden.")
+            if row["status"] == "queued":
+                con.execute("UPDATE jobs SET status='stopped', finished_at=?, exit_code=?, error_message=? WHERE id=?", (now_iso(), -15, "Job wurde aus der Warteschlange entfernt.", job_id))
+                try:
+                    with open(row["log_path"], "a", encoding="utf-8", errors="replace") as log:
+                        log.write(f"[{now_iso()}] Job wurde aus der Warteschlange entfernt.\n")
+                except Exception:
+                    pass
+                return
+            if row["status"] not in {"starting", "running"}:
+                return
+            con.execute("UPDATE jobs SET status='stopping' WHERE id=?", (job_id,))
 
     if (row["job_type"] or "") == "time_sync":
         with INTERNAL_JOB_CANCEL_EVENTS_LOCK:
@@ -4996,17 +5183,8 @@ def stop_job(job_id: int) -> None:
     with RUNNING_PROCESSES_LOCK:
         proc = RUNNING_PROCESSES.get(job_id)
     if not proc:
-        pid = row["pid"]
-        if not pid:
-            return
-        try:
-            os.killpg(int(pid), signal.SIGTERM)
-            time.sleep(JOB_STOP_GRACE_SECONDS)
-            os.killpg(int(pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        # A starting job or pending retry checks the state before spawning.
         return
-
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         try:
@@ -5120,6 +5298,9 @@ def list_schedules_for_mirror(mirror_id: int) -> List[Dict[str, Any]]:
 
 
 def list_relevant_schedules_for_mirror(mirror_id: int) -> List[Dict[str, Any]]:
+    if (overview := _OVERVIEW.get()) is not None:
+        schedules = overview["mirrors"]
+        return schedules.get(mirror_id, []) + schedules.get(None, [])
     with db() as con:
         rows = con.execute(
             """
@@ -5171,6 +5352,11 @@ def list_relevant_schedules_for_script(script_name: str) -> List[Dict[str, Any]]
     script_name = (script_name or "").strip()
     if not script_name:
         return []
+    if (overview := _OVERVIEW.get()) is not None:
+        schedules = overview["scripts"]
+        return (schedules.get(("single", script_name), []) +
+                schedules.get(("selected", script_name), []) +
+                schedules.get(("all", None), []))
     with db() as con:
         rows = con.execute(
             """
@@ -5205,7 +5391,8 @@ def job_source_label(source: str) -> str:
     if source.startswith("schedule:"):
         try:
             sid = int(source.split(":", 1)[1])
-            schedule = get_schedule(sid)
+            overview = _OVERVIEW.get()
+            schedule = overview["schedules"].get(sid) if overview is not None else get_schedule(sid)
             if schedule:
                 return "Zeitplan: " + str(schedule.get("name") or f"#{sid}")
         except Exception:
@@ -5263,12 +5450,12 @@ def schedule_is_due(schedule: Dict[str, Any], now: dt.datetime) -> Tuple[bool, s
             return False, ""
         if stype == "daily" and now.weekday() not in weekdays:
             return False, ""
-        for time_value in parse_times_list(schedule.get("times") or "22:00"):
+        for time_value in sorted(parse_times_list(schedule.get("times") or "22:00")):
             hour, minute = parse_hhmm(time_value)
             slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             window = dt.timedelta(seconds=max(SCHEDULER_SCAN_SECONDS + 90, 120))
             key = f"{slot.date().isoformat()}T{time_value}"
-            if slot <= now < slot + window and key != last_key:
+            if slot <= now < slot + window and key > last_key:
                 return True, key
         return False, ""
     if stype == "interval":
@@ -5645,46 +5832,48 @@ def pending_auto_size_calculations() -> List[Dict[str, Any]]:
 
 
 def save_pending_auto_size_calculations(items: List[Dict[str, Any]]) -> None:
-    settings = load_settings()
-    cleaned: List[Dict[str, Any]] = []
-    seen: set[str] = set()
-    for item in items[-200:]:
-        path_value = _normalized_size_path(str(item.get("path") or ""))
-        if not path_value:
-            continue
-        key = f"{item.get('target_type') or 'path'}:{item.get('target_id') or path_value}:{path_value}"
-        if key in seen:
-            continue
-        seen.add(key)
-        new_item = dict(item)
-        new_item["path"] = path_value
-        cleaned.append(new_item)
-    settings["pending_auto_size_calculations"] = cleaned
-    settings["pending_auto_size_calculations_updated_at"] = now_iso()
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        cleaned: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in items[-200:]:
+            path_value = _normalized_size_path(str(item.get("path") or ""))
+            if not path_value:
+                continue
+            key = f"{item.get('target_type') or 'path'}:{item.get('target_id') or path_value}:{path_value}"
+            if key in seen:
+                continue
+            seen.add(key)
+            new_item = dict(item)
+            new_item["path"] = path_value
+            cleaned.append(new_item)
+        settings["pending_auto_size_calculations"] = cleaned
+        settings["pending_auto_size_calculations_updated_at"] = now_iso()
+        save_settings(settings)
 
 
 def add_pending_auto_size_calculation(*, target_type: str, target_id: str, target_name: str, path_value: str, job_id: int, finished_at: str, source: str) -> None:
-    path_value = _normalized_size_path(path_value)
-    if not path_value:
-        return
-    items = pending_auto_size_calculations()
-    # Für dasselbe Ziel reicht der neueste Marker. So kann ein Profil nicht mehrfach
-    # unnötig in der automatischen Größenwarteschlange landen.
-    dedupe_key = (target_type, str(target_id), path_value)
-    items = [item for item in items if (item.get("target_type"), str(item.get("target_id") or ""), item.get("path")) != dedupe_key]
-    item = {
-        "target_type": target_type,
-        "target_id": str(target_id),
-        "target_name": target_name,
-        "path": path_value,
-        "job_id": int(job_id),
-        "finished_at": finished_at,
-        "source": source,
-        "created_at": now_iso(),
-    }
-    items.append(item)
-    save_pending_auto_size_calculations(items)
+    with SETTINGS_LOCK:
+        path_value = _normalized_size_path(path_value)
+        if not path_value:
+            return
+        items = pending_auto_size_calculations()
+        # Für dasselbe Ziel reicht der neueste Marker. So kann ein Profil nicht mehrfach
+        # unnötig in der automatischen Größenwarteschlange landen.
+        dedupe_key = (target_type, str(target_id), path_value)
+        items = [item for item in items if (item.get("target_type"), str(item.get("target_id") or ""), item.get("path")) != dedupe_key]
+        item = {
+            "target_type": target_type,
+            "target_id": str(target_id),
+            "target_name": target_name,
+            "path": path_value,
+            "job_id": int(job_id),
+            "finished_at": finished_at,
+            "source": source,
+            "created_at": now_iso(),
+        }
+        items.append(item)
+        save_pending_auto_size_calculations(items)
     old = _size_cache_row(path_value) or {}
     _write_size_cache(
         path_value,
@@ -5830,7 +6019,10 @@ def auto_size_recalculation_scan() -> None:
                 started += 1
             else:
                 remaining.append(item)
-        save_pending_auto_size_calculations(remaining)
+        with SETTINGS_LOCK:
+            # Preserve markers added while this scan was checking the filesystem.
+            current = pending_auto_size_calculations()
+            save_pending_auto_size_calculations([item for item in current if item not in pending or item in remaining])
         if started:
             add_event("info", f"Automatische Größenberechnung gestartet: {started} Ziel(e), Ruhefenster {auto_size_idle_minutes()} Minuten.")
         if skipped_current:
@@ -5839,6 +6031,40 @@ def auto_size_recalculation_scan() -> None:
         log_webui_exception("auto_size_recalculation_scan", exc)
         add_event("warning", f"Automatische Größenberechnung konnte nicht geprüft werden: {exc}")
 
+def dispatch_schedule(schedule: Dict[str, Any], run_key: str) -> bool:
+    slot = (int(schedule["id"]), run_key)
+    source = f"schedule:{slot[0]}"
+    scripts = schedule.get("job_kind") == "script"
+    if scripts:
+        targets = {f"script:{name}": name for name in script_targets_for_schedule(schedule)}
+    else:
+        targets = {f"mirror:{m['id']}": m["name"] for m in targets_for_schedule(schedule)}
+    with db() as con:
+        dispatched = {row[0] for row in con.execute(
+            "SELECT target FROM schedule_dispatches WHERE schedule_id=? AND run_key=?", slot)}
+    for key, name in targets.items():
+        if key in dispatched:
+            continue
+        try:
+            if scripts:
+                if get_running_job_for_script(name):
+                    continue
+                job_id = start_script_job(name, source=source, slot=slot)
+            else:
+                mirror_id = int(key.split(":", 1)[1])
+                if get_running_job_for_mirror(mirror_id):
+                    continue
+                job_id = start_job(mirror_id, dry_run=bool(schedule["dry_run"]), source=source, slot=slot)
+            dispatched.add(key)
+            add_event("info", f"Zeitplan '{schedule['name']}' hat Job #{job_id} für {name} eingereiht.")
+        except Exception as exc:
+            add_event("error", f"Zeitplan '{schedule['name']}' konnte {name} nicht einreihen: {exc}")
+    # Do not advance a calendar schedule past targets still busy within its window.
+    if schedule["schedule_type"] == "interval":
+        return bool(dispatched)
+    return bool(targets) and targets.keys() <= dispatched
+
+
 def scheduler_scan() -> None:
     if not SCHEDULER_LOCK.acquire(blocking=False):
         return
@@ -5846,43 +6072,30 @@ def scheduler_scan() -> None:
         cleanup_old_jobs_and_logs()
         now = local_now()
 
-        # Neue flexible Zeitplanliste: mehrere Uhrzeiten, globale Zeitpläne und löschbare Einzeleinträge.
-        for schedule in list_job_schedules():
-            due, run_key = schedule_is_due(schedule, now)
-            if not due:
-                continue
-            started_any = False
-            if (schedule.get("job_kind") or "mirror") == "script":
-                for script_name in script_targets_for_schedule(schedule):
-                    try:
-                        safe_user_script_path(script_name)
-                        job_id = start_script_job(script_name, source=f"schedule:{schedule['id']}")
-                        started_any = True
-                        add_event("info", f"Zeitplan '{schedule['name']}' hat Benutzerskript-Job #{job_id} für {script_name} eingereiht.")
-                    except Exception as exc:
-                        add_event("error", f"Zeitplan '{schedule['name']}' konnte Benutzerskript {script_name or '-'} nicht einreihen: {exc}")
-            else:
-                for mirror in targets_for_schedule(schedule):
-                    if get_running_job_for_mirror(mirror["id"]):
-                        continue
-                    try:
-                        job_id = start_job(mirror["id"], dry_run=bool(int(schedule.get("dry_run") or 0)), source=f"schedule:{schedule['id']}")
-                        started_any = True
-                        add_event("info", f"Zeitplan '{schedule['name']}' hat Job #{job_id} für {mirror['name']} eingereiht.")
-                    except Exception as exc:
-                        add_event("error", f"Zeitplan '{schedule['name']}' konnte {mirror['name']} nicht einreihen: {exc}")
-            if started_any:
-                mark_schedule_run(int(schedule["id"]), run_key)
+        schedules = list_job_schedules()
+        profile_ids = {item["mirror_id"] for item in schedules if item["origin"] == "profile"}
+        with db() as con:
+            con.execute("DELETE FROM schedule_dispatches WHERE run_key < ?",
+                        ((now.date() - dt.timedelta(days=2)).isoformat(),))
+        for schedule in schedules:
+            complete = True
+            while True:
+                due, run_key = schedule_is_due(schedule, now)
+                if not due:
+                    break
+                complete = dispatch_schedule(schedule, run_key) and complete
+                if complete:
+                    mark_schedule_run(int(schedule["id"]), run_key)
+                if schedule["schedule_type"] == "interval":
+                    break
+                schedule["last_run_key"] = run_key
 
         # Kompatibilität: alte einfache Profil-Zeitpläne weiter auswerten.
         for mirror in list_mirrors():
-            if not mirror.get("enabled"):
+            mode = mirror.get("schedule_mode") or "manual"
+            if mode == "manual" or not mirror.get("enabled") or mirror["id"] in profile_ids:
                 continue
             if get_running_job_for_mirror(mirror["id"]):
-                continue
-
-            mode = mirror.get("schedule_mode") or "manual"
-            if mode == "manual":
                 continue
 
             due = False
@@ -5926,13 +6139,24 @@ def scheduler_loop() -> None:
     while True:
         try:
             scheduler_scan()
-            healthcheck_scan()
-            update_check_scan()
             process_queued_size_calculations()
             auto_size_recalculation_scan()
         except Exception as exc:
             add_event("error", f"Scheduler-/Healthcheck-Fehler: {exc}")
         time.sleep(SCHEDULER_SCAN_SECONDS)
+
+
+def network_monitor_loop() -> None:
+    # Network I/O must never consume the scheduler's dispatch window.
+    pause = threading.Event()
+    pause.wait(5)
+    while True:
+        try:
+            healthcheck_scan()
+            update_check_scan()
+        except Exception as exc:
+            add_event("warning", f"Healthcheck/Update: {exc}")
+        pause.wait(max(1, SCHEDULER_SCAN_SECONDS))
 
 
 def start_scheduler_thread() -> None:
@@ -5941,6 +6165,7 @@ def start_scheduler_thread() -> None:
         return
     thread = threading.Thread(target=scheduler_loop, daemon=True, name="debmirror-scheduler")
     thread.start()
+    threading.Thread(target=network_monitor_loop, daemon=True, name="debmirror-monitor").start()
     SCHEDULER_STARTED = True
 
 
@@ -6082,6 +6307,7 @@ def inject_globals():
 
 @app.route("/")
 @require_auth
+@with_overview
 def dashboard():
     try:
         mirrors = list_mirrors()
@@ -6185,15 +6411,17 @@ def dashboard_layout_save():
 @app.route("/dashboard/layout/reset", methods=["POST"])
 @require_admin
 def dashboard_layout_reset():
-    settings = load_settings()
-    settings.pop("dashboard_layout", None)
-    settings["dashboard_layout_updated_at"] = now_iso()
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        settings.pop("dashboard_layout", None)
+        settings["dashboard_layout_updated_at"] = now_iso()
+        save_settings(settings)
     return jsonify({"ok": True, "layout": dashboard_layout_settings()})
 
 
 @app.route("/mirrors")
 @require_auth
+@with_overview
 def mirrors_page():
     mirrors = list_mirrors()
     for m in mirrors:
@@ -6303,15 +6531,17 @@ def profile_generator_settings():
         action = request.form.get("action")
         try:
             if action == "reset":
-                settings = load_settings()
-                settings.pop("profile_generator_config", None)
-                save_settings(settings)
+                with SETTINGS_LOCK:
+                    settings = load_settings()
+                    settings.pop("profile_generator_config", None)
+                    save_settings(settings)
                 flash("Generator-Konfiguration wurde auf Standard zurückgesetzt.", "success")
                 return redirect(url_for("profile_generator_settings"))
             if action == "reset_scan_paths":
-                settings = load_settings()
-                settings.pop("profile_scan_path_variables", None)
-                save_settings(settings)
+                with SETTINGS_LOCK:
+                    settings = load_settings()
+                    settings.pop("profile_scan_path_variables", None)
+                    save_settings(settings)
                 flash("Suchpfad-Variablen wurden auf Standard zurückgesetzt.", "success")
                 return redirect(url_for("profile_generator_settings"))
             if action == "save_scan_paths":
@@ -8746,6 +8976,15 @@ def classify_job_error(log_text: str, exit_code: Optional[int], error_message: s
             "matching_keyrings": matching_keyrings,
         }
 
+    if "configured to refuse --dry-run" in text:
+        return {
+            **empty,
+            "type": "rsync-dry-run",
+            "title": "Der rsync-Server lehnt Dry-Runs ab",
+            "detail": "Dieser Server erlaubt keine Simulation mit --dry-run (-n). Ein normaler Lauf kann trotzdem funktionieren.",
+            "action": "Wähle für den Test einen anderen Server mit Dry-Run-Unterstützung. Ein Echtlauf wird nicht automatisch gestartet.",
+        }
+
     if "rsync error" in text or "connection timed out" in text or "temporary failure" in text or "connection refused" in text:
         return {
             "type": "network",
@@ -8866,7 +9105,7 @@ def job_log(job_id: int):
 def job_stream(job_id: int):
     def generate():
         try:
-            position = max(0, int(request.args.get("offset", "0")))
+            position = max(0, int(request.headers.get("Last-Event-ID") or request.args.get("offset", "0")))
         except Exception:
             position = 0
         last_status = None
@@ -8878,19 +9117,21 @@ def job_stream(job_id: int):
                 if not row:
                     yield "event: error\ndata: Job nicht gefunden\n\n"
                     break
-                path = Path(row["log_path"])
-                if path.exists():
+                path = safe_job_log_path(row["log_path"])
+                if path and path.is_file():
                     try:
                         current_size = path.stat().st_size
                         if position > current_size:
                             position = 0
                         with open(path, "r", encoding="utf-8", errors="replace") as f:
                             f.seek(position)
-                            chunk = f.read()
+                            chunk = f.read(65536)
                             position = f.tell()
                         if chunk:
                             data = json.dumps({"chunk": chunk, "status": row["status"], "offset": position})
-                            yield f"event: log\ndata: {data}\n\n"
+                            yield f"id: {position}\nevent: log\ndata: {data}\n\n"
+                            if position < current_size:
+                                continue
                     except Exception as exc:
                         data = json.dumps({"chunk": f"\n[Live-Log Fehler: {exc}]\n", "status": row["status"], "offset": position})
                         yield f"event: log\ndata: {data}\n\n"
@@ -8898,7 +9139,7 @@ def job_stream(job_id: int):
                     data = json.dumps({"status": row["status"]})
                     yield f"event: status\ndata: {data}\n\n"
                     last_status = row["status"]
-                if row["status"] not in {"queued", "running", "stopping"}:
+                if row["status"] not in ACTIVE_JOB_STATUSES:
                     # Job- und Logschreiber erhalten kurz Zeit, die letzten Daten zu
                     # persistieren, bevor Dauer und Diagnose an den Browser gehen.
                     time.sleep(1)
@@ -9965,18 +10206,19 @@ def save_keyring_metadata(filename: str, values: Dict[str, Any]) -> None:
     filename = secure_filename(filename)
     if not filename:
         raise ValueError("Ungültiger Dateiname.")
-    settings = load_settings()
-    all_meta = settings.get("keyring_metadata") if isinstance(settings.get("keyring_metadata"), dict) else {}
-    current = all_meta.get(filename) if isinstance(all_meta.get(filename), dict) else {}
-    for key, value in values.items():
-        if value is None:
-            current.pop(key, None)
-        else:
-            current[key] = value
-    current["updated_at"] = now_iso()
-    all_meta[filename] = current
-    settings["keyring_metadata"] = all_meta
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        all_meta = settings.get("keyring_metadata") if isinstance(settings.get("keyring_metadata"), dict) else {}
+        current = all_meta.get(filename) if isinstance(all_meta.get(filename), dict) else {}
+        for key, value in values.items():
+            if value is None:
+                current.pop(key, None)
+            else:
+                current[key] = value
+        current["updated_at"] = now_iso()
+        all_meta[filename] = current
+        settings["keyring_metadata"] = all_meta
+        save_settings(settings)
 
 
 
@@ -9986,9 +10228,10 @@ def mirror_keyring_assignment_settings() -> Dict[str, List[Dict[str, Any]]]:
 
 
 def save_mirror_keyring_assignment_settings(assignments: Dict[str, List[Dict[str, Any]]]) -> None:
-    settings = load_settings()
-    settings["mirror_keyring_assignments"] = assignments
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        settings["mirror_keyring_assignments"] = assignments
+        save_settings(settings)
 
 
 def keyring_filename_from_path(path_value: str) -> str:
@@ -10041,20 +10284,21 @@ def migrate_legacy_keyring_assignments() -> None:
     assignment. This keeps old installations compatible and makes the existing
     key immediately visible in the new UI.
     """
-    assignments = mirror_keyring_assignment_settings()
-    changed = False
-    with db() as con:
-        rows = con.execute("SELECT id, keyring FROM mirrors WHERE COALESCE(keyring, '') != '' ORDER BY id").fetchall()
-    for row in rows:
-        mirror_id = int(row["id"])
-        if str(mirror_id) in assignments:
-            continue
-        name = keyring_filename_from_path(row["keyring"] or "")
-        if name and (APP_KEYRING_DIR / name).exists():
-            assignments[str(mirror_id)] = [{"filename": name, "assigned_at": now_iso(), "migrated": 1}]
-            changed = True
-    if changed:
-        save_mirror_keyring_assignment_settings(assignments)
+    with SETTINGS_LOCK:
+        assignments = mirror_keyring_assignment_settings()
+        changed = False
+        with db() as con:
+            rows = con.execute("SELECT id, keyring FROM mirrors WHERE COALESCE(keyring, '') != '' ORDER BY id").fetchall()
+        for row in rows:
+            mirror_id = int(row["id"])
+            if str(mirror_id) in assignments:
+                continue
+            name = keyring_filename_from_path(row["keyring"] or "")
+            if name and (APP_KEYRING_DIR / name).exists():
+                assignments[str(mirror_id)] = [{"filename": name, "assigned_at": now_iso(), "migrated": 1}]
+                changed = True
+        if changed:
+            save_mirror_keyring_assignment_settings(assignments)
 
 
 def gpg_temp_home(prefix: str) -> Path:
@@ -10147,9 +10391,10 @@ def save_removed_master_key_fingerprints(fingerprints: Iterable[str]) -> None:
         fp = normalize_fingerprint(str(item or ""))
         if fp and fp not in cleaned:
             cleaned.append(fp)
-    settings = load_settings()
-    settings["removed_master_key_fingerprints"] = cleaned
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        settings["removed_master_key_fingerprints"] = cleaned
+        save_settings(settings)
 
 
 def mark_master_key_removed(fingerprint: str) -> None:
@@ -10210,16 +10455,17 @@ def remove_key_fingerprint_metadata_for_fingerprint(fingerprint: str) -> None:
     fp = normalize_fingerprint(fingerprint)
     if not fp:
         return
-    settings = load_settings()
-    all_meta = settings.get("key_fingerprint_metadata") if isinstance(settings.get("key_fingerprint_metadata"), dict) else {}
-    changed = False
-    for existing in list(all_meta.keys()):
-        if fingerprint_matches(existing, fp):
-            all_meta.pop(existing, None)
-            changed = True
-    if changed:
-        settings["key_fingerprint_metadata"] = all_meta
-        save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        all_meta = settings.get("key_fingerprint_metadata") if isinstance(settings.get("key_fingerprint_metadata"), dict) else {}
+        changed = False
+        for existing in list(all_meta.keys()):
+            if fingerprint_matches(existing, fp):
+                all_meta.pop(existing, None)
+                changed = True
+        if changed:
+            settings["key_fingerprint_metadata"] = all_meta
+            save_settings(settings)
 
 
 def remove_master_key(fingerprint: str) -> str:
@@ -10266,12 +10512,13 @@ def delete_archived_keyring_file(filename: str, source_type: str = "") -> str:
     name = path.name
     path.unlink()
     remove_key_fingerprint_metadata_for_file(name)
-    settings = load_settings()
-    all_meta = settings.get("keyring_metadata") if isinstance(settings.get("keyring_metadata"), dict) else {}
-    if name in all_meta:
-        all_meta.pop(name, None)
-        settings["keyring_metadata"] = all_meta
-        save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        all_meta = settings.get("keyring_metadata") if isinstance(settings.get("keyring_metadata"), dict) else {}
+        if name in all_meta:
+            all_meta.pop(name, None)
+            settings["keyring_metadata"] = all_meta
+            save_settings(settings)
     return name
 
 
@@ -10431,12 +10678,13 @@ def set_mirror_keyring_assignment_items(mirror_id: int, items: Iterable[Dict[str
             continue
         seen.add(key)
         cleaned.append({"filename": name, "fingerprint": fp, "assigned_at": now_iso()})
-    assignments = mirror_keyring_assignment_settings()
-    if cleaned:
-        assignments[str(mirror_id)] = cleaned
-    else:
-        assignments.pop(str(mirror_id), None)
-    save_mirror_keyring_assignment_settings(assignments)
+    with SETTINGS_LOCK:
+        assignments = mirror_keyring_assignment_settings()
+        if cleaned:
+            assignments[str(mirror_id)] = cleaned
+        else:
+            assignments.pop(str(mirror_id), None)
+        save_mirror_keyring_assignment_settings(assignments)
 
 
 def assigned_fingerprints_for_mirror(mirror_id: int) -> List[str]:
@@ -11200,43 +11448,45 @@ def key_fingerprint_metadata_settings() -> Dict[str, Dict[str, Any]]:
 
 
 def save_key_fingerprint_metadata(filename: str, details: Dict[str, Any], source_url: str = "", display_name: str = "", notes: str = "") -> None:
-    settings = load_settings()
-    all_meta = settings.get("key_fingerprint_metadata") if isinstance(settings.get("key_fingerprint_metadata"), dict) else {}
-    for item in details.get("keys") or []:
-        fp = normalize_fingerprint(item.get("fingerprint") or "")
-        if not fp:
-            continue
-        current = all_meta.get(fp) if isinstance(all_meta.get(fp), dict) else {}
-        current.update({
-            "keyring": filename,
-            "key_id": item.get("key_id") or "",
-            "uids": [uid.get("uid") for uid in item.get("uids") or [] if uid.get("uid")],
-            "algorithm": item.get("algorithm") or "",
-            "length": item.get("length") or "",
-            "created": item.get("created") or "",
-            "expires": item.get("expires") or "",
-            "status": item.get("status") or "unbekannt",
-            "source_url": source_url or current.get("source_url", ""),
-            "display_name": display_name or current.get("display_name", ""),
-            "notes": notes or current.get("notes", ""),
-            "updated_at": now_iso(),
-        })
-        all_meta[fp] = current
-    settings["key_fingerprint_metadata"] = all_meta
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        all_meta = settings.get("key_fingerprint_metadata") if isinstance(settings.get("key_fingerprint_metadata"), dict) else {}
+        for item in details.get("keys") or []:
+            fp = normalize_fingerprint(item.get("fingerprint") or "")
+            if not fp:
+                continue
+            current = all_meta.get(fp) if isinstance(all_meta.get(fp), dict) else {}
+            current.update({
+                "keyring": filename,
+                "key_id": item.get("key_id") or "",
+                "uids": [uid.get("uid") for uid in item.get("uids") or [] if uid.get("uid")],
+                "algorithm": item.get("algorithm") or "",
+                "length": item.get("length") or "",
+                "created": item.get("created") or "",
+                "expires": item.get("expires") or "",
+                "status": item.get("status") or "unbekannt",
+                "source_url": source_url or current.get("source_url", ""),
+                "display_name": display_name or current.get("display_name", ""),
+                "notes": notes or current.get("notes", ""),
+                "updated_at": now_iso(),
+            })
+            all_meta[fp] = current
+        settings["key_fingerprint_metadata"] = all_meta
+        save_settings(settings)
 
 
 def remove_key_fingerprint_metadata_for_file(filename: str) -> None:
-    settings = load_settings()
-    all_meta = settings.get("key_fingerprint_metadata") if isinstance(settings.get("key_fingerprint_metadata"), dict) else {}
-    changed = False
-    for fp, meta in list(all_meta.items()):
-        if isinstance(meta, dict) and meta.get("keyring") == filename:
-            all_meta.pop(fp, None)
-            changed = True
-    if changed:
-        settings["key_fingerprint_metadata"] = all_meta
-        save_settings(settings)
+    with SETTINGS_LOCK:
+        settings = load_settings()
+        all_meta = settings.get("key_fingerprint_metadata") if isinstance(settings.get("key_fingerprint_metadata"), dict) else {}
+        changed = False
+        for fp, meta in list(all_meta.items()):
+            if isinstance(meta, dict) and meta.get("keyring") == filename:
+                all_meta.pop(fp, None)
+                changed = True
+        if changed:
+            settings["key_fingerprint_metadata"] = all_meta
+            save_settings(settings)
 
 
 def keyring_duplicate_matches(fingerprints: Iterable[str], exclude_name: str = "", include_master: bool = True) -> List[Dict[str, Any]]:
@@ -11799,12 +12049,13 @@ def keyring_delete(filename: str):
             names = ", ".join(m.get("name") or f"#{m.get('id')}" for m in used)
             raise ValueError(f"Keyring wird noch von Mirror-Profilen verwendet: {names}. Entferne zuerst die Zuordnung im Profil.")
         path.unlink(missing_ok=True)
-        settings = load_settings()
-        meta = settings.get("keyring_metadata") if isinstance(settings.get("keyring_metadata"), dict) else {}
-        if path.name in meta:
-            meta.pop(path.name, None)
-            settings["keyring_metadata"] = meta
-            save_settings(settings)
+        with SETTINGS_LOCK:
+            settings = load_settings()
+            meta = settings.get("keyring_metadata") if isinstance(settings.get("keyring_metadata"), dict) else {}
+            if path.name in meta:
+                meta.pop(path.name, None)
+                settings["keyring_metadata"] = meta
+                save_settings(settings)
         remove_key_fingerprint_metadata_for_file(path.name)
         rebuild_master_keyring()
         flash("Keyring gelöscht. Master-Keyring wurde neu aufgebaut.", "success")
@@ -11897,11 +12148,12 @@ def users_page():
                 if not user.get("id"):
                     raise ValueError("Der aktuell angemeldete Benutzer konnte nicht eindeutig ermittelt werden.")
                 create_or_update_user(username, password, role=user.get("role", "admin"), enabled=1, user_id=int(user["id"]), language=normalize_language(user.get("language")), appearance=normalize_appearance(user.get("appearance")))
-                settings = load_settings()
-                settings.pop("admin_username", None)
-                settings.pop("admin_password_hash", None)
-                settings["auth_updated_at"] = now_iso()
-                save_settings(settings)
+                with SETTINGS_LOCK:
+                    settings = load_settings()
+                    settings.pop("admin_username", None)
+                    settings.pop("admin_password_hash", None)
+                    settings["auth_updated_at"] = now_iso()
+                    save_settings(settings)
                 session.clear()
                 flash("Zugang wurde geändert. Bitte neu einloggen.", "success")
                 return redirect(url_for("login"))
@@ -12101,6 +12353,7 @@ def api_safe_mirror(mirror: Dict[str, Any]) -> Dict[str, Any]:
 
 @app.route("/api/v1/mirrors")
 @require_api_scope("read")
+@with_overview
 def api_mirrors():
     rows = [api_safe_mirror(row) for row in list_mirrors()]
     for row in rows:
@@ -12471,7 +12724,8 @@ def safe_extract_zip_to_tmp(uploaded_path: Path) -> Path:
 
 
 def copy_table_rows(src_db: Path, table: str, replace: bool = False, *, destination: Optional[sqlite3.Connection] = None) -> int:
-    allowed_tables = {"mirrors", "healthchecks", "job_schedules", "users", "api_tokens"}
+    allowed_tables = {"mirrors", "healthchecks", "job_schedules", "users", "api_tokens",
+                      "schedule_dispatches", "healthcheck_history"}
     if table not in allowed_tables:
         raise ValueError("Nicht erlaubte Backup-Tabelle.")
     src = sqlite3.connect(src_db.resolve().as_uri() + "?mode=ro", uri=True)
@@ -12479,6 +12733,8 @@ def copy_table_rows(src_db: Path, table: str, replace: bool = False, *, destinat
     try:
         src_cols_rows = src.execute(f"PRAGMA table_info({table})").fetchall()
         if not src_cols_rows:
+            if table in {"schedule_dispatches", "healthcheck_history"}:
+                return 0
             raise ValueError("Backup-Datenbank enthält nicht alle benötigten Tabellen.")
         src_cols = [r["name"] for r in src_cols_rows]
         rows = [dict(r) for r in src.execute(f"SELECT * FROM {table}").fetchall()]
@@ -12505,6 +12761,97 @@ def copy_table_rows(src_db: Path, table: str, replace: bool = False, *, destinat
         return count
 
 
+@contextmanager
+def exclusive_restore():
+    global _RESTORING
+    own_request = int(has_request_context() and bool(g.get("registered_request")))
+    with _REQUEST_GATE:
+        if _RESTORING or _ACTIVE_REQUESTS > own_request:
+            raise ValueError("Andere Anfragen sind aktiv. Bitte Wiederherstellung später erneut starten.")
+        _RESTORING = True
+    try:
+        with SCHEDULER_LOCK, JOB_TRANSITION_LOCK, HEALTHCHECK_LOCK, SETTINGS_LOCK:
+            if HEALTHCHECK_RUNNING or queued_or_active_jobs_count():
+                raise ValueError("Bitte vor der Wiederherstellung laufende und wartende Jobs und Prüfungen abschließen.")
+            yield
+    finally:
+        with _REQUEST_GATE:
+            _RESTORING = False
+
+
+def restore_previous_files(previous):
+    # Keep bind-mount roots in place. Attempt every target even on I/O errors.
+    failures = []
+    for path, saved, directory in previous:
+        try:
+            if directory:
+                if path.exists():
+                    for entry in path.iterdir():
+                        if entry.is_symlink() or not entry.is_dir():
+                            entry.unlink()
+                        else:
+                            shutil.rmtree(entry)
+                if saved.exists():
+                    shutil.copytree(saved, path, dirs_exist_ok=True, symlinks=True)
+                elif path.exists():
+                    path.rmdir()
+            elif saved.exists():
+                shutil.copy2(saved, path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            failures.append(exc)
+    if failures:
+        raise failures[0]
+
+
+@contextmanager
+def restore_transaction():
+    # The rollback copy contains private data. Never place it in the extract
+    # directory, which is deleted unconditionally on return.
+    recovery = Path(tempfile.mkdtemp(prefix="restore-recovery-", dir=APP_DATA_DIR))
+    retain = False
+    previous = []
+    try:
+        roots = (SETTINGS_PATH, NOTIFICATION_SECRET_KEY_PATH, APP_KEYRING_DIR,
+                 IMPORT_SCRIPT_DIR, USER_SCRIPT_DIR, SSH_DIR)
+        for index, path in enumerate(roots):
+            directory = index >= 2
+            saved = recovery / str(index)
+            if path.is_symlink() or path.resolve() in recovery.resolve().parents:
+                raise ValueError("Ungültiges Wiederherstellungsziel.")
+            if path.exists():
+                if directory:
+                    if any(item.is_symlink() for item in path.rglob("*")):
+                        raise ValueError("Wiederherstellungsziel enthält symbolische Links.")
+                    shutil.copytree(path, saved, symlinks=True)
+                else:
+                    shutil.copy2(path, saved)
+            previous.append((path, saved, directory))
+        changed = set()
+        try:
+            with db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                token = _RESTORE_DB.set(con)
+                try:
+                    yield changed
+                finally:
+                    _RESTORE_DB.reset(token)
+        except BaseException:
+            try:
+                restore_previous_files(item for item in previous if item[0] in changed)
+            except OSError as exc:
+                retain = True
+                raise RuntimeError(f"Dateien konnten nicht vollständig zurückgesetzt werden. Lokale Sicherung: {recovery}") from exc
+            raise
+    finally:
+        if not retain:
+            try:
+                shutil.rmtree(recovery)
+            except OSError as exc:
+                log_webui_exception("cleanup restore recovery", exc)
+
+
 def restore_full_backup_from_path(zip_path: Path, replace: bool = False, include_users: bool = True, include_api_tokens: bool = False, backup_password: str = "") -> Dict[str, int]:
     source_path = zip_path
     working_path = decrypt_backup_to_zip(source_path, backup_password)
@@ -12525,136 +12872,139 @@ def restore_full_backup_from_path(zip_path: Path, replace: bool = False, include
         config_path = tmp / "config_export.json"
         if not db_snapshot.is_file() and not config_path.is_file():
             raise ValueError("Backup enthält keine Datenbank oder Konfiguration.")
-        # Validate the key before touching data; install it only after the
-        # database import succeeds so a rejected snapshot keeps the old key.
-        restored_secret_key = tmp / "secrets" / "notification-secrets.key"
-        if restored_secret_key.exists():
-            key_bytes = restored_secret_key.read_bytes().strip()
-            if Fernet is None:
-                raise ValueError("Verschlüsselungsbibliothek fehlt; Benachrichtigungs-Schlüssel kann nicht geprüft werden.")
-            try:
-                Fernet(key_bytes)
-            except Exception as exc:
-                raise ValueError("Benachrichtigungs-Schlüssel im Backup ist ungültig.") from exc
-            if not replace and NOTIFICATION_SECRET_KEY_PATH.exists() and NOTIFICATION_SECRET_KEY_PATH.read_bytes().strip() != key_bytes:
-                notify = load_settings().get("notify") or {}
-                has_notification_secrets = isinstance(notify, dict) and any(str(notify.get(field) or "").startswith(SECRET_PREFIX) for field in SECRET_FIELDS)
-                with db() as con:
-                    has_mirror_secrets = con.execute("SELECT 1 FROM mirrors WHERE remote_password_enc LIKE ? LIMIT 1", (SECRET_PREFIX + "%",)).fetchone() is not None
-                if has_notification_secrets or has_mirror_secrets:
-                    raise ValueError("Backup mit anderem Verschlüsselungsschlüssel kann nicht mit vorhandenen verschlüsselten Zugangsdaten zusammengeführt werden.")
-        if db_snapshot.exists():
-            # All restored tables and removals belong to one transaction.
-            # A bad row in any later table must roll back the earlier tables.
-            with db() as con:
-                if replace:
-                    if include_api_tokens:
-                        con.execute("DELETE FROM api_tokens")
-                    if include_users:
-                        con.execute("DELETE FROM users")
-                    con.execute("DELETE FROM job_schedules")
-                    con.execute("DELETE FROM healthchecks")
-                    con.execute("DELETE FROM mirrors")
-                result["mirrors"] = copy_table_rows(db_snapshot, "mirrors", destination=con)
-                result["healthchecks"] = copy_table_rows(db_snapshot, "healthchecks", destination=con)
-                result["schedules"] = copy_table_rows(db_snapshot, "job_schedules", destination=con)
-                if include_users:
-                    result["users"] = copy_table_rows(db_snapshot, "users", destination=con)
-                if include_api_tokens:
-                    result["api_tokens"] = copy_table_rows(db_snapshot, "api_tokens", destination=con)
-        else:
-            if config_path.exists():
-                imported = import_config_data(json.loads(config_path.read_text(encoding="utf-8")), replace_existing=replace)
-                result["mirrors"] = imported.get("mirrors", 0)
-                result["healthchecks"] = imported.get("healthchecks", 0)
-                result["settings"] = imported.get("settings", 0)
-        if restored_secret_key.exists():
-            APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp_key = NOTIFICATION_SECRET_KEY_PATH.with_suffix(".restore-tmp")
-            try:
-                tmp_key.write_bytes(key_bytes + b"\n")
-                secure_chmod(tmp_key, 0o600)
-                tmp_key.replace(NOTIFICATION_SECRET_KEY_PATH)
-                secure_chmod(NOTIFICATION_SECRET_KEY_PATH, 0o600)
-            finally:
-                tmp_key.unlink(missing_ok=True)
-            result["secret_key"] = 1
-        if (tmp / "settings.json").exists():
-            shutil.copy2(tmp / "settings.json", SETTINGS_PATH)
-            secure_chmod(SETTINGS_PATH, 0o600)
-            result["settings"] += 1
-        permission_map: Dict[str, int] = {}
-        permissions_path = tmp / "permissions.json"
-        if permissions_path.exists():
-            try:
-                raw_permissions = json.loads(permissions_path.read_text(encoding="utf-8"))
-                if isinstance(raw_permissions, dict):
-                    for arcname, mode in raw_permissions.items():
-                        if isinstance(arcname, str):
-                            permission_map[arcname] = int(mode) & 0o700
-            except Exception as exc:
-                add_event("warning", f"Dateirechte-Metadaten im Backup konnten nicht gelesen werden: {exc}")
-        for folder, dest, key, arc_prefix in [
-            (tmp / "keyrings", APP_KEYRING_DIR, "keyrings", "keyrings"),
-            (tmp / "import-scripts", IMPORT_SCRIPT_DIR, "import_scripts", "import-scripts"),
-            (tmp / "user-scripts", USER_SCRIPT_DIR, "user_scripts", "user-scripts"),
-            (tmp / "ssh", SSH_DIR, "ssh_files", "ssh"),
-        ]:
-            if folder.exists():
-                if replace and dest.exists():
-                    for pth in dest.iterdir():
-                        if pth.is_file() or pth.is_symlink():
-                            pth.unlink()
-                        elif pth.is_dir():
-                            shutil.rmtree(pth)
-                dest.mkdir(parents=True, exist_ok=True)
-                for src in folder.rglob("*"):
-                    if src.is_file():
-                        rel = src.relative_to(folder)
-                        out = dest / rel
-                        out.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(src, out)
-                        arcname = f"{arc_prefix}/{rel.as_posix()}"
-                        mode = permission_map.get(arcname)
-                        if mode is None:
-                            # Backups before v0.1.68 have no permissions.json, but
-                            # their ZIP entries usually still contain Unix modes.
-                            mode = stat.S_IMODE(src.stat().st_mode) & 0o700
-                        if key == "user_scripts" and not (mode & 0o111):
-                            # Compatibility fallback for backups produced or
-                            # repacked on systems that stripped Unix ZIP attrs.
-                            try:
-                                first_line = src.open("rb").readline(256)
-                            except OSError:
-                                first_line = b""
-                            if first_line.startswith(b"#!"):
-                                mode |= 0o700
-                        if mode:
-                            try:
-                                out.chmod((mode & 0o700) or 0o600)
-                                result["permissions"] += 1
-                            except OSError:
-                                pass
-                        result[key] += 1
-        if SSH_DIR.exists():
-            try:
-                SSH_DIR.chmod(0o700)
-                SSH_KEY_DIR.mkdir(parents=True, exist_ok=True)
-                SSH_KEY_DIR.chmod(0o700)
-                for key_path in SSH_KEY_DIR.iterdir():
-                    if key_path.is_file() and not key_path.is_symlink():
-                        key_path.chmod(0o600)
-                if SSH_KNOWN_HOSTS_PATH.exists():
-                    SSH_KNOWN_HOSTS_PATH.chmod(0o600)
-            except OSError:
-                pass
-        migrate_notification_secret_storage()
-        secret_status = notification_secret_storage_status()
-        if secret_status["unreadable_fields"]:
-            add_event("warning", "Backup wiederhergestellt, aber Benachrichtigungs-Geheimwerte konnten nicht vollständig entschlüsselt werden.")
-        ensure_secure_runtime_permissions()
-        add_event("warning", f"Backup wiederhergestellt: {source_path.name}")
-        return result
+        with exclusive_restore():
+            # Validate the key before touching data; install it only after the
+            # database import succeeds so a rejected snapshot keeps the old key.
+            restored_secret_key = tmp / "secrets" / "notification-secrets.key"
+            if restored_secret_key.exists():
+                key_bytes = restored_secret_key.read_bytes().strip()
+                if Fernet is None:
+                    raise ValueError("Verschlüsselungsbibliothek fehlt; Benachrichtigungs-Schlüssel kann nicht geprüft werden.")
+                try:
+                    Fernet(key_bytes)
+                except Exception as exc:
+                    raise ValueError("Benachrichtigungs-Schlüssel im Backup ist ungültig.") from exc
+                if not replace and NOTIFICATION_SECRET_KEY_PATH.exists() and NOTIFICATION_SECRET_KEY_PATH.read_bytes().strip() != key_bytes:
+                    notify = load_settings().get("notify") or {}
+                    has_notification_secrets = isinstance(notify, dict) and any(str(notify.get(field) or "").startswith(SECRET_PREFIX) for field in SECRET_FIELDS)
+                    with db() as con:
+                        has_mirror_secrets = con.execute("SELECT 1 FROM mirrors WHERE remote_password_enc LIKE ? LIMIT 1", (SECRET_PREFIX + "%",)).fetchone() is not None
+                    if has_notification_secrets or has_mirror_secrets:
+                        raise ValueError("Backup mit anderem Verschlüsselungsschlüssel kann nicht mit vorhandenen verschlüsselten Zugangsdaten zusammengeführt werden.")
+            with restore_transaction() as changed:
+                if db_snapshot.exists():
+                    # All restored tables and removals belong to one transaction.
+                    # A bad row in any later table must roll back the earlier tables.
+                    with db() as con:
+                        if replace:
+                            if include_api_tokens:
+                                con.execute("DELETE FROM api_tokens")
+                            if include_users:
+                                con.execute("DELETE FROM users")
+                            con.execute("DELETE FROM job_schedules")
+                            con.execute("DELETE FROM healthchecks")
+                            con.execute("DELETE FROM mirrors")
+                        result["mirrors"] = copy_table_rows(db_snapshot, "mirrors", destination=con)
+                        result["healthchecks"] = copy_table_rows(db_snapshot, "healthchecks", destination=con)
+                        result["schedules"] = copy_table_rows(db_snapshot, "job_schedules", destination=con)
+                        copy_table_rows(db_snapshot, "schedule_dispatches", destination=con)
+                        if replace:
+                            copy_table_rows(db_snapshot, "healthcheck_history", destination=con)
+                        if include_users:
+                            result["users"] = copy_table_rows(db_snapshot, "users", destination=con)
+                        if include_api_tokens:
+                            result["api_tokens"] = copy_table_rows(db_snapshot, "api_tokens", destination=con)
+                else:
+                    if config_path.exists():
+                        changed.add(SETTINGS_PATH)
+                        imported = import_config_data(json.loads(config_path.read_text(encoding="utf-8")), replace_existing=replace)
+                        result["mirrors"] = imported.get("mirrors", 0)
+                        result["healthchecks"] = imported.get("healthchecks", 0)
+                        result["settings"] = imported.get("settings", 0)
+                changed.update((SETTINGS_PATH, NOTIFICATION_SECRET_KEY_PATH))
+                if restored_secret_key.exists():
+                    APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+                    tmp_key = NOTIFICATION_SECRET_KEY_PATH.with_suffix(f".{secrets.token_hex(8)}.restore-tmp")
+                    try:
+                        tmp_key.write_bytes(key_bytes + b"\n")
+                        secure_chmod(tmp_key, 0o600)
+                        tmp_key.replace(NOTIFICATION_SECRET_KEY_PATH)
+                        secure_chmod(NOTIFICATION_SECRET_KEY_PATH, 0o600)
+                    finally:
+                        tmp_key.unlink(missing_ok=True)
+                    result["secret_key"] = 1
+                if (tmp / "settings.json").exists():
+                    save_settings(json.loads(settings_file.read_text(encoding="utf-8")))
+                    result["settings"] += 1
+                permission_map: Dict[str, int] = {}
+                permissions_path = tmp / "permissions.json"
+                if permissions_path.exists():
+                    try:
+                        raw_permissions = json.loads(permissions_path.read_text(encoding="utf-8"))
+                        if isinstance(raw_permissions, dict):
+                            for arcname, mode in raw_permissions.items():
+                                if isinstance(arcname, str):
+                                    permission_map[arcname] = int(mode) & 0o700
+                    except Exception as exc:
+                        add_event("warning", f"Dateirechte-Metadaten im Backup konnten nicht gelesen werden: {exc}")
+                for folder, dest, key, arc_prefix in [
+                    (tmp / "keyrings", APP_KEYRING_DIR, "keyrings", "keyrings"),
+                    (tmp / "import-scripts", IMPORT_SCRIPT_DIR, "import_scripts", "import-scripts"),
+                    (tmp / "user-scripts", USER_SCRIPT_DIR, "user_scripts", "user-scripts"),
+                    (tmp / "ssh", SSH_DIR, "ssh_files", "ssh"),
+                ]:
+                    if folder.exists():
+                        changed.add(dest)
+                        if replace and dest.exists():
+                            for pth in dest.iterdir():
+                                if pth.is_file() or pth.is_symlink():
+                                    pth.unlink()
+                                elif pth.is_dir():
+                                    shutil.rmtree(pth)
+                        dest.mkdir(parents=True, exist_ok=True)
+                        for src in folder.rglob("*"):
+                            if src.is_file():
+                                rel = src.relative_to(folder)
+                                out = dest / rel
+                                out.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(src, out)
+                                arcname = f"{arc_prefix}/{rel.as_posix()}"
+                                mode = permission_map.get(arcname)
+                                if mode is None:
+                                    # Backups before v0.1.68 have no permissions.json, but
+                                    # their ZIP entries usually still contain Unix modes.
+                                    mode = stat.S_IMODE(src.stat().st_mode) & 0o700
+                                if key == "user_scripts" and not (mode & 0o111):
+                                    # Compatibility fallback for backups produced or
+                                    # repacked on systems that stripped Unix ZIP attrs.
+                                    try:
+                                        with src.open("rb") as stream:
+                                            first_line = stream.readline(256)
+                                    except OSError:
+                                        first_line = b""
+                                    if first_line.startswith(b"#!"):
+                                        mode |= 0o700
+                                if mode:
+                                    out.chmod((mode & 0o700) or 0o600)
+                                    result["permissions"] += 1
+                                result[key] += 1
+                if SSH_DIR.exists():
+                    changed.add(SSH_DIR)
+                    SSH_DIR.chmod(0o700)
+                    SSH_KEY_DIR.mkdir(parents=True, exist_ok=True)
+                    SSH_KEY_DIR.chmod(0o700)
+                    for key_path in SSH_KEY_DIR.iterdir():
+                        if key_path.is_file() and not key_path.is_symlink():
+                            key_path.chmod(0o600)
+                    if SSH_KNOWN_HOSTS_PATH.exists():
+                        SSH_KNOWN_HOSTS_PATH.chmod(0o600)
+                migrate_notification_secret_storage()
+                secret_status = notification_secret_storage_status()
+                if secret_status["unreadable_fields"] or secret_status.get("unreadable_mirror_passwords"):
+                    raise ValueError("Wiederhergestellte Zugangsdaten konnten nicht entschlüsselt werden.")
+                ensure_secure_runtime_permissions()
+                add_event("warning", f"Backup wiederhergestellt: {source_path.name}")
+                return result
     finally:
         if tmp is not None:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -12765,7 +13115,7 @@ def build_config_export() -> Dict[str, Any]:
             notify_export.pop(field, None)
         safe_settings["notify"] = notify_export
     with db() as con:
-        healthchecks = [row_to_dict(r) for r in con.execute("SELECT name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private FROM healthchecks ORDER BY name").fetchall()]
+        healthchecks = [row_to_dict(r) for r in con.execute("SELECT name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private, failure_threshold, recovery_threshold FROM healthchecks ORDER BY name").fetchall()]
         schedules = [row_to_dict(r) for r in con.execute("SELECT name, job_kind, mirror_id, script_name, script_selection, script_names, enabled, schedule_type, times, weekdays, interval_hours, dry_run, origin FROM job_schedules ORDER BY name").fetchall()]
     return {"format": "debmirror-manager-config", "format_version": 2, "app_version": APP_VERSION, "exported_at": now_iso(), "mirrors": mirrors, "healthchecks": healthchecks, "schedules": schedules, "settings": safe_settings}
 
@@ -12809,6 +13159,7 @@ def import_config_data(data: Dict[str, Any], replace_existing: bool = False) -> 
                 "timeout_seconds": int(h.get("timeout_seconds") or 10), "interval_minutes": int(h.get("interval_minutes") or 60),
                 "enabled": 1 if h.get("enabled", 1) else 0, "allow_private": 1 if h.get("allow_private") else 0, "updated_at": now_iso(), "created_at": now_iso(),
             }
+            vals.update(healthcheck_thresholds(h))
             if not vals["name"] or not vals["url"]:
                 continue
             vals["timeout_seconds"] = max(1, min(120, vals["timeout_seconds"]))
@@ -12826,10 +13177,10 @@ def import_config_data(data: Dict[str, Any], replace_existing: bool = False) -> 
                     raise ValueError(f"Healthcheck {vals['name']}: HTTP-Status muss zwischen 100 und 599 liegen.")
                 validate_outbound_url(vals["url"], allowed_schemes=("http", "https"), allow_private=bool(vals["allow_private"]))
             if row and replace_existing:
-                con.execute("UPDATE healthchecks SET url=:url, expected_status=:expected_status, method=:method, timeout_seconds=:timeout_seconds, interval_minutes=:interval_minutes, enabled=:enabled, allow_private=:allow_private, updated_at=:updated_at WHERE id=:id", {**vals, "id": row["id"]})
+                con.execute("UPDATE healthchecks SET url=:url, expected_status=:expected_status, method=:method, timeout_seconds=:timeout_seconds, interval_minutes=:interval_minutes, enabled=:enabled, allow_private=:allow_private, failure_threshold=:failure_threshold, recovery_threshold=:recovery_threshold, result_streak=0, last_notify_state=CASE WHEN url=:url AND method=:method AND expected_status=:expected_status THEN last_notify_state ELSE '' END, updated_at=:updated_at WHERE id=:id", {**vals, "id": row["id"]})
                 imported["healthchecks"] += 1
             elif not row:
-                con.execute("INSERT INTO healthchecks(name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private, created_at, updated_at) VALUES (:name, :url, :expected_status, :method, :timeout_seconds, :interval_minutes, :enabled, :allow_private, :created_at, :updated_at)", vals)
+                con.execute("INSERT INTO healthchecks(name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private, failure_threshold, recovery_threshold, created_at, updated_at) VALUES (:name, :url, :expected_status, :method, :timeout_seconds, :interval_minutes, :enabled, :allow_private, :failure_threshold, :recovery_threshold, :created_at, :updated_at)", vals)
                 imported["healthchecks"] += 1
         for sched in data.get("schedules", []):
             name = str(sched.get("name") or "").strip()
@@ -12861,12 +13212,13 @@ def import_config_data(data: Dict[str, Any], replace_existing: bool = False) -> 
                 imported["schedules"] += 1
     safe_settings = data.get("settings") or {}
     if isinstance(safe_settings, dict):
-        current = load_settings()
-        for key in ("notify", "max_parallel_jobs", "job_retention_days", "log_retention_days", "job_list_limit", "dashboard_recent_jobs_limit", "dashboard_events_limit", "size_cache_ttl_seconds", "size_calc_timeout_seconds", "size_calc_max_parallel", "auto_size_recalc_enabled", "auto_size_idle_minutes", "storage_guard_enabled", "storage_guard_threshold_percent", "profile_generator_config", "profile_scan_path_variables", "dashboard_layout", "user_script_targets", "keyring_metadata", "key_fingerprint_metadata", "mirror_keyring_assignments"):
-            if key in safe_settings:
-                current[key] = safe_settings[key]
-                imported["settings"] += 1
-        save_settings(current)
+        with SETTINGS_LOCK:
+            current = load_settings()
+            for key in ("notify", "max_parallel_jobs", "job_retention_days", "log_retention_days", "job_list_limit", "dashboard_recent_jobs_limit", "dashboard_events_limit", "size_cache_ttl_seconds", "size_calc_timeout_seconds", "size_calc_max_parallel", "auto_size_recalc_enabled", "auto_size_idle_minutes", "storage_guard_enabled", "storage_guard_threshold_percent", "profile_generator_config", "profile_scan_path_variables", "dashboard_layout", "user_script_targets", "keyring_metadata", "key_fingerprint_metadata", "mirror_keyring_assignments"):
+                if key in safe_settings:
+                    current[key] = safe_settings[key]
+                    imported["settings"] += 1
+            save_settings(current)
     return imported
 
 
@@ -12940,30 +13292,31 @@ def notification_form_settings() -> Dict[str, Any]:
 
 
 def save_notification_settings(form) -> None:
-    raw_current = raw_notification_settings()
-    notify = notification_defaults()
-    notify.update({
-        "enabled": bool_from_form("enabled"), "on_success": bool_from_form("on_success"), "on_error": bool_from_form("on_error"), "on_healthcheck_error": bool_from_form("on_healthcheck_error"), "on_healthcheck_recovery": bool_from_form("on_healthcheck_recovery"),
-        "smtp_enabled": bool_from_form("smtp_enabled"), "smtp_host": form.get("smtp_host", "").strip(), "smtp_port": int(form.get("smtp_port") or 587), "smtp_tls": bool_from_form("smtp_tls"),
-        "smtp_username": form.get("smtp_username", "").strip(), "smtp_from": form.get("smtp_from", "").strip(), "smtp_to": form.get("smtp_to", "").strip(),
-        "telegram_enabled": bool_from_form("telegram_enabled"), "telegram_chat_id": form.get("telegram_chat_id", "").strip(),
-        "discord_enabled": bool_from_form("discord_enabled"),
-    })
-    secret_map = {
-        "smtp_password": form.get("smtp_password", ""),
-        "telegram_bot_token": form.get("telegram_bot_token", ""),
-        "discord_webhook_url": form.get("discord_webhook_url", ""),
-    }
-    for field, new_value in secret_map.items():
-        new_value = (new_value or "").strip()
-        if new_value:
-            notify[field] = encrypt_secret(new_value)
-        else:
-            notify[field] = raw_current.get(field, "")
-    settings = load_settings()
-    settings["notify"] = notify
-    settings["notify_updated_at"] = now_iso()
-    save_settings(settings)
+    with SETTINGS_LOCK:
+        raw_current = raw_notification_settings()
+        notify = notification_defaults()
+        notify.update({
+            "enabled": bool_from_form("enabled"), "on_success": bool_from_form("on_success"), "on_error": bool_from_form("on_error"), "on_healthcheck_error": bool_from_form("on_healthcheck_error"), "on_healthcheck_recovery": bool_from_form("on_healthcheck_recovery"),
+            "smtp_enabled": bool_from_form("smtp_enabled"), "smtp_host": form.get("smtp_host", "").strip(), "smtp_port": int(form.get("smtp_port") or 587), "smtp_tls": bool_from_form("smtp_tls"),
+            "smtp_username": form.get("smtp_username", "").strip(), "smtp_from": form.get("smtp_from", "").strip(), "smtp_to": form.get("smtp_to", "").strip(),
+            "telegram_enabled": bool_from_form("telegram_enabled"), "telegram_chat_id": form.get("telegram_chat_id", "").strip(),
+            "discord_enabled": bool_from_form("discord_enabled"),
+        })
+        secret_map = {
+            "smtp_password": form.get("smtp_password", ""),
+            "telegram_bot_token": form.get("telegram_bot_token", ""),
+            "discord_webhook_url": form.get("discord_webhook_url", ""),
+        }
+        for field, new_value in secret_map.items():
+            new_value = (new_value or "").strip()
+            if new_value:
+                notify[field] = encrypt_secret(new_value)
+            else:
+                notify[field] = raw_current.get(field, "")
+        settings = load_settings()
+        settings["notify"] = notify
+        settings["notify_updated_at"] = now_iso()
+        save_settings(settings)
 
 
 def post_json(url: str, payload: Dict[str, Any], timeout: int = 20) -> None:
@@ -13358,7 +13711,47 @@ def _run_healthcheck_probe(check: Dict[str, Any], method: str, timeout_seconds: 
         }
 
 
+HEALTHCHECK_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="healthcheck")
+HEALTHCHECK_LOCK = threading.Lock()
+HEALTHCHECK_RUNNING: set[int] = set()
+
+
+class HealthcheckBusy(RuntimeError):
+    pass
+
+
+def _reserve_check(check_id: int) -> bool:
+    with HEALTHCHECK_LOCK:
+        if check_id in HEALTHCHECK_RUNNING:
+            return False
+        HEALTHCHECK_RUNNING.add(check_id)
+        return True
+
+
 def run_healthcheck_once(check: Dict[str, Any]) -> Dict[str, Any]:
+    if not _reserve_check(check["id"]):
+        raise HealthcheckBusy("Diese Prüfung läuft bereits.")
+    return _run_reserved_check(check["id"], scheduled=False)
+
+
+def _run_reserved_check(check_id: int, scheduled: bool):
+    try:
+        # A queued check may have been deleted, edited or disabled while waiting.
+        current = get_healthcheck(check_id)
+        if current and (current["enabled"] or not scheduled):
+            return _probe_and_record(current)
+        if not scheduled:
+            raise ValueError("Healthcheck nicht gefunden.")
+    except Exception as exc:
+        if not scheduled:
+            raise
+        add_event("warning", f"Healthcheck #{check_id}: {exc}")
+    finally:
+        with HEALTHCHECK_LOCK:
+            HEALTHCHECK_RUNNING.discard(check_id)
+
+
+def _probe_and_record(check: Dict[str, Any]) -> Dict[str, Any]:
     method = (check.get("method") or "GET").upper()
     if method not in {"GET", "HEAD", "PING", "FTP"}:
         method = "GET"
@@ -13378,14 +13771,27 @@ def run_healthcheck_once(check: Dict[str, Any]) -> Dict[str, Any]:
     state = "ok" if ok else "error"
     previous_state = str(check.get("last_notify_state") or "").strip().lower()
     checked_at = now_iso()
+    streak = int(check["result_streak"]) + 1 if check["last_ok"] == int(ok) else 1
+    threshold = check["recovery_threshold" if ok else "failure_threshold"]
+    confirmed = streak >= threshold or (ok and previous_state != "error")
+    notify_state = state if confirmed else previous_state
     with db() as con:
-        con.execute(
-            "UPDATE healthchecks SET last_check_at=?, last_ok=?, last_status_code=?, last_latency_ms=?, last_error=?, last_notify_state=? WHERE id=?",
-            (checked_at, 1 if ok else 0, status_code, latency, err, state, check["id"]),
+        updated = con.execute(
+            """UPDATE healthchecks SET last_check_at=?, last_ok=?, last_status_code=?, last_latency_ms=?,
+               last_error=?, last_notify_state=?, result_streak=? WHERE id=? AND updated_at=?""",
+            (checked_at, int(ok), status_code, latency, err, notify_state, streak, check["id"], check["updated_at"]),
         )
+        if not updated.rowcount:
+            raise HealthcheckBusy("Die Prüfung wurde zwischenzeitlich geändert.")
+        con.execute("""INSERT INTO healthcheck_history
+            (check_id,checked_at,ok,status_code,latency_ms,attempts,error) VALUES (?,?,?,?,?,?,?)""",
+            (check["id"], checked_at, int(ok), status_code, latency, attempt, err[:500]))
+        con.execute("""DELETE FROM healthcheck_history WHERE check_id=? AND id NOT IN
+                    (SELECT id FROM healthcheck_history WHERE check_id=? ORDER BY id DESC LIMIT 20)""",
+                    (check["id"], check["id"]))
 
     notify_cfg = notification_settings()
-    if notify_cfg.get("enabled"):
+    if confirmed and notify_cfg.get("enabled"):
         if not ok and notify_cfg.get("on_healthcheck_error") and previous_state != "error":
             if method == "PING":
                 detail = f"Ping-Ziel: {check['url']}\nStatus: fehlgeschlagen\nFehler: {err}\nZeit: {checked_at}"
@@ -13435,10 +13841,26 @@ def healthcheck_scan() -> None:
                 last_at = None
         interval = max(1, int(check.get("interval_minutes") or 60))
         if not last_at or now - last_at >= dt.timedelta(minutes=interval):
-            try:
-                run_healthcheck_once(check)
-            except Exception as exc:
-                add_event("warning", f"Healthcheck Fehler: {check.get('name')}: {exc}")
+            if _reserve_check(check["id"]):
+                try:
+                    HEALTHCHECK_POOL.submit(_run_reserved_check, check["id"], True)
+                except Exception:
+                    with HEALTHCHECK_LOCK:
+                        HEALTHCHECK_RUNNING.discard(check["id"])
+                    raise
+
+
+def healthcheck_history():
+    grouped = {}
+    with db() as con:
+        for row in con.execute("SELECT * FROM healthcheck_history ORDER BY id DESC"):
+            grouped.setdefault(row["check_id"], []).append(dict(row))
+    return grouped
+
+
+def healthcheck_thresholds(data):
+    return {name: max(1, min(10, int(data.get(name) or 1)))
+            for name in ("failure_threshold", "recovery_threshold")}
 
 
 @app.route("/healthchecks", methods=["GET", "POST"])
@@ -13462,6 +13884,8 @@ def healthchecks_page():
                     "interval_minutes": max(1, int(request.form.get("interval_minutes") or 60)),
                     "enabled": bool_from_form("enabled"), "allow_private": bool_from_form("allow_private"), "updated_at": now_iso(),
                 }
+                values.update(healthcheck_thresholds(request.form))
+                values["updated_at"] = local_now().isoformat(timespec="microseconds")
                 if not values["name"] or not values["url"]:
                     raise ValueError("Name und Zieladresse sind Pflichtfelder.")
                 if values["method"] not in {"GET", "HEAD", "PING", "FTP"}:
@@ -13479,10 +13903,10 @@ def healthchecks_page():
                 with db() as con:
                     if check_id_raw:
                         values["id"] = int(check_id_raw)
-                        con.execute("UPDATE healthchecks SET name=:name, url=:url, expected_status=:expected_status, method=:method, timeout_seconds=:timeout_seconds, interval_minutes=:interval_minutes, enabled=:enabled, allow_private=:allow_private, updated_at=:updated_at WHERE id=:id", values)
+                        con.execute("UPDATE healthchecks SET name=:name, url=:url, expected_status=:expected_status, method=:method, timeout_seconds=:timeout_seconds, interval_minutes=:interval_minutes, enabled=:enabled, allow_private=:allow_private, failure_threshold=:failure_threshold, recovery_threshold=:recovery_threshold, result_streak=0, last_notify_state=CASE WHEN url=:url AND method=:method AND expected_status=:expected_status THEN last_notify_state ELSE '' END, updated_at=:updated_at WHERE id=:id", values)
                     else:
                         values["created_at"] = now_iso()
-                        con.execute("INSERT INTO healthchecks(name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private, created_at, updated_at) VALUES (:name, :url, :expected_status, :method, :timeout_seconds, :interval_minutes, :enabled, :allow_private, :created_at, :updated_at)", values)
+                        con.execute("INSERT INTO healthchecks(name, url, expected_status, method, timeout_seconds, interval_minutes, enabled, allow_private, failure_threshold, recovery_threshold, created_at, updated_at) VALUES (:name, :url, :expected_status, :method, :timeout_seconds, :interval_minutes, :enabled, :allow_private, :failure_threshold, :recovery_threshold, :created_at, :updated_at)", values)
                 flash("Healthcheck gespeichert.", "success")
                 return redirect(url_for("healthchecks_page"))
             if action == "delete":
@@ -13500,7 +13924,8 @@ def healthchecks_page():
             raise ValueError("Unbekannte Aktion.")
         except Exception as exc:
             flash(str(exc), "danger")
-    return render_template("healthchecks.html", checks=list_healthchecks(), edit_check=edit_check)
+    return render_template("healthchecks.html", checks=list_healthchecks(), edit_check=edit_check,
+                           history=healthcheck_history())
 
 
 @app.route("/api/v1/schedules")
@@ -13521,7 +13946,10 @@ def api_healthcheck_run(check_id: int):
     check = get_healthcheck(check_id)
     if not check:
         return jsonify({"ok": False, "error": "Healthcheck not found"}), 404
-    return jsonify({"ok": True, "result": run_healthcheck_once(check)})
+    try:
+        return jsonify({"ok": True, "result": run_healthcheck_once(check)})
+    except HealthcheckBusy as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
 
 # ---------------------------------------------------------------------------
 # Static content pages
@@ -13639,8 +14067,8 @@ BUILTIN_HELP = {
     "en": "# DebMirror Manager\n\nThe detailed README.md documentation was not found. Check the project installation.\n",
 }
 BUILTIN_RELEASE_NOTES = {
-    "de": "# Release Notes\n\n## v1.0.8\n\n- Ersatz-Release-Notes. Normalerweise wird RELEASE_NOTES.de.md aus dem Projektordner gelesen.\n",
-    "en": "# Release Notes\n\n## v1.0.8\n\n- Fallback release notes. RELEASE_NOTES.md is normally loaded from the project directory.\n",
+    "de": "# Release Notes\n\n## v1.0.9\n\n- Ersatz-Release-Notes. Normalerweise wird RELEASE_NOTES.de.md aus dem Projektordner gelesen.\n",
+    "en": "# Release Notes\n\n## v1.0.9\n\n- Fallback release notes. RELEASE_NOTES.md is normally loaded from the project directory.\n",
 }
 
 # ---------------------------------------------------------------------------

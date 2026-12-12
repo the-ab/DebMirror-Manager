@@ -22,6 +22,8 @@ Do not create `*.en.md` files. Whenever an information document is added or chan
 
 ## Local checks
 
+Run `python scripts/check_release.py` to check the latest commit in a temporary directory. It reports the commit and test ZIP SHA-256 and runs the repository checks, syntax checks and tests. Add `--compose` to validate all Compose variants. Add `--upgrade-from v1.0.8` to test the file upgrade from a trusted previous Git revision. Both options require Docker Compose. The check publishes nothing and starts no containers.
+
 Use Python 3.13 and install the locked production dependencies plus the development tools:
 
 ```bash

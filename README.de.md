@@ -2,9 +2,16 @@
 
 DebMirror Manager ist eine Docker-basierte WebUI für lokale APT-Repository-Spiegel. Der Schwerpunkt liegt auf `debmirror`; zusätzlich können eigene Benutzerskripte wie `lftp`-, `rsync`- oder Hersteller-Sync-Skripte als Jobs ausgeführt, geplant und überwacht werden.
 
-Aktuelle Version: **1.0.8**
+Aktuelle Version: **1.0.9**
 
-Release v1.0.8 ergänzt ARM-Images und aktualisiert die Container-Pakete.
+Version 1.0.9 beschleunigt das Dashboard und verbessert Zeitpläne, Jobstopps und Healthchecks.
+
+- Zeitpläne merken sich bereits eingereihte Ziele. Ein gestoppter Job startet nicht nachträglich. Die Speichersperre lässt zulässige Jobs weiter passieren.
+- Das Dashboard lädt Jobdaten, Zeitpläne und Größen gesammelt. Die englische Ansicht verwendet wiederkehrende Übersetzungen innerhalb einer Antwort erneut.
+- Healthchecks laufen unabhängig vom Scheduler. Fehler und Entwarnungen lassen sich über mehrere Prüfungen bestätigen. Pro Ziel sind die letzten 20 Ergebnisse sichtbar.
+- Das Live-Protokoll bleibt beim Jobstart verbunden, setzt nach einem Verbindungsabbruch am letzten Ereignis fort und begrenzt die Anzeige auf 200.000 Zeichen. Die Logdatei bleibt erhalten.
+- Die Diagnose erkennt, wenn der rsync-Server einen Dry-Run ausdrücklich ablehnt. Ein regulärer Lauf startet dadurch nie automatisch.
+- Gleichzeitige Einstellungsänderungen sind geschützt. Bei Fehlern während der Wiederherstellung setzt die Anwendung Datenbank und geänderte Dateien zurück.
 
 ## Projektstatus, Unabhängigkeit und Lizenz
 
@@ -49,7 +56,7 @@ DebMirror Manager kann entweder lokal aus dem Release-ZIP gebaut oder direkt als
 ### Variante A: Lokaler Build aus dem Release-ZIP
 
 ```bash
-unzip debmirror-manager-v1.0.8.zip
+unzip debmirror-manager-v1.0.9.zip
 cd debmirror-manager
 chmod +x install.sh update.sh set-admin-password.sh
 ./install.sh
@@ -65,10 +72,10 @@ Das veröffentlichte Image steht unter folgenden Namen bereit:
 
 ```text
 ghcr.io/the-ab/debmirror-manager:latest
-ghcr.io/the-ab/debmirror-manager:v1.0.8
+ghcr.io/the-ab/debmirror-manager:v1.0.9
 ```
 
-`latest` folgt dem jeweils zuletzt veröffentlichten Image. Für kontrollierte Installationen und reproduzierbare Updates sollte ein konkreter Versions-Tag wie `v1.0.8` verwendet werden.
+`latest` folgt dem jeweils zuletzt veröffentlichten Image. Für kontrollierte Installationen und reproduzierbare Updates sollte ein konkreter Versions-Tag wie `v1.0.9` verwendet werden.
 
 Der Ordner `docker-compose/` enthält zwei eigenständige Varianten sowie eine vollständige Beschreibung aller ENV-Variablen:
 
@@ -132,7 +139,7 @@ WSGI_LOG_LEVEL=info
 
 Live-Logs verwenden Server-Sent Events. Heartbeats halten auch ausgabearme, lange Jobs offen; ein normales Verlassen oder Neuladen der Jobseite wird nicht als Anwendungsfehler protokolliert.
 
-Das lokal gebaute WebUI-Image besitzt fest den eindeutigen Namen `debmirror-manager:latest`. Die veröffentlichte Image-Variante verwendet dagegen `ghcr.io/the-ab/debmirror-manager:latest` beziehungsweise einen Versions-Tag wie `ghcr.io/the-ab/debmirror-manager:v1.0.8`. Die frühere automatisch erzeugte Doppelbezeichnung `debmirror-manager-debmirror-manager:latest` wird vom Wartungsskript bei späteren Rebuilds oder Updates entfernt, sofern sie nicht mehr von einem alten Container verwendet wird. Beim erstmaligen Wechsel von einem älteren Updater kann das ungenutzte Alt-Image noch vorhanden bleiben; es kann dann einmalig mit `docker image rm debmirror-manager-debmirror-manager:latest` entfernt werden.
+Das lokal gebaute WebUI-Image besitzt fest den eindeutigen Namen `debmirror-manager:latest`. Die veröffentlichte Image-Variante verwendet dagegen `ghcr.io/the-ab/debmirror-manager:latest` beziehungsweise einen Versions-Tag wie `ghcr.io/the-ab/debmirror-manager:v1.0.9`. Die frühere automatisch erzeugte Doppelbezeichnung `debmirror-manager-debmirror-manager:latest` wird vom Wartungsskript bei späteren Rebuilds oder Updates entfernt, sofern sie nicht mehr von einem alten Container verwendet wird. Beim erstmaligen Wechsel von einem älteren Updater kann das ungenutzte Alt-Image noch vorhanden bleiben; es kann dann einmalig mit `docker image rm debmirror-manager-debmirror-manager:latest` entfernt werden.
 
 ## Update
 
@@ -149,11 +156,11 @@ cp /pfad/zur/debmirror-manager-vNEU.zip.sha256 updates/
 
 `update.sh` prüft ZIP-Version und SHA-256, erstellt Sicherungen, ersetzt die Projektdateien und baut/startet die lokalen Container neu. Ab v1.0.3 werden im eigenständigen `docker-compose/`-Ordner sowohl eine vorhandene `.env` als auch `.env.no-nginx` gesichert und unverändert wiederhergestellt. Die Vorlagen, Compose-Dateien und lokalen README-Dateien werden dagegen auf den neuen Release-Stand aktualisiert.
 
-**ZIP-Update von v1.0.6 auf v1.0.8:** ZIP und SHA-Datei nach `updates/` kopieren, die Prüfsumme prüfen und den vorhandenen Updater ausführen. Vorhandene Daten und alle drei ENV-Dateien bleiben erhalten.
+**ZIP-Update von v1.0.8 auf v1.0.9:** ZIP und SHA-Datei nach `updates/` kopieren, die Prüfsumme prüfen und den vorhandenen Updater ausführen. Vorhandene Daten und alle drei ENV-Dateien bleiben erhalten.
 
 ```sh
-(cd updates && sha256sum -c debmirror-manager-v1.0.8.zip.sha256)
-bash ./update.sh --file updates/debmirror-manager-v1.0.8.zip
+(cd updates && sha256sum -c debmirror-manager-v1.0.9.zip.sha256)
+bash ./update.sh --file updates/debmirror-manager-v1.0.9.zip
 ```
 
 **Einmaliger ZIP-Übergang von v1.0.3 auf v1.0.4:** Der alte Updater kennt die neuen deutschen Richtliniendateien und `docs/` noch nicht. ZIP und SHA-Datei zunächst nach `updates/` kopieren, die Prüfsumme prüfen und dann den neuen Updater aus dem geprüften Paket verwenden. Die drei vorhandenen ENV-Dateien bleiben erhalten.
@@ -199,7 +206,7 @@ docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml pull
 docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml up -d
 ```
 
-Bei einem festen Tag wird zuerst `DMM_IMAGE_TAG=v1.0.8` beziehungsweise die gewünschte neuere Version in der verwendeten ENV-Datei eingetragen. Persistente Daten unter `DATA_PATH` und Mirror-Inhalte unter `MIRROR_PATH` bleiben beim Containerupdate erhalten.
+Bei einem festen Tag wird zuerst `DMM_IMAGE_TAG=v1.0.9` beziehungsweise die gewünschte neuere Version in der verwendeten ENV-Datei eingetragen. Persistente Daten unter `DATA_PATH` und Mirror-Inhalte unter `MIRROR_PATH` bleiben beim Containerupdate erhalten.
 
 ## Sprache und Darstellung
 
@@ -541,6 +548,10 @@ Dry-Runs und Benutzerskripte bleiben erlaubt. Die Einstellungen befinden sich un
 
 ## Healthchecks
 
+Automatische Prüfungen laufen unabhängig vom Zeitplan für Mirror-Jobs. Bis zu vier Prüfungen laufen gleichzeitig. Bei einer laufenden Prüfung für denselben Eintrag liefert ein zusätzlicher API-Start HTTP 409.
+
+Unter **Healthchecks** stellst du je Ziel ein, wie viele aufeinanderfolgende Fehler einen Alarm und wie viele Erfolge eine Entwarnung auslösen. Beide Werte liegen zwischen 1 und 10. Standard und bisherige Installationen verwenden jeweils 1. Alle Versuche innerhalb einer Prüfung zählen zusammen als ein Ergebnis. Manuelle Prüfungen zählen mit. Bei einem Intervall von fünf Minuten und einem Grenzwert von zwei folgt der Alarm frühestens nach dem zweiten fehlgeschlagenen Prüflauf. Der Verlauf zeigt die letzten 20 Ergebnisse mit Zeitpunkt, Latenz, Versuchszahl und gegebenenfalls Fehlermeldung. Bei einem Ziel- oder Methodenwechsel oder einem anderen erwarteten Status beginnt der Verlauf neu.
+
 Healthchecks unterstützen drei Prüfarten:
 
 - **HTTP/HTTPS (GET oder HEAD):** prüft eine URL, den erwarteten HTTP-Status und die Antwortzeit.
@@ -562,7 +573,7 @@ Vorübergehende Netzwerkfehler (auch „Network is unreachable“), Zeitübersch
 
 ## Benachrichtigungen
 
-Unter **Betrieb -> Benachrichtigungen** können SMTP-Mail, Telegram und Discord konfiguriert werden. **Dry-Run-Jobs sind reine Testläufe und versenden grundsätzlich keine Job-Benachrichtigungen**, unabhängig davon, ob sie erfolgreich sind oder fehlschlagen. Für Healthchecks lassen sich Fehlerbenachrichtigungen und die einmalige Meldung bei erneuter Erreichbarkeit getrennt aktivieren. Geheimwerte wie SMTP-Passwort, Telegram-Bot-Token und Discord-Webhook werden nicht im Formular angezeigt. Neue Eingaben ersetzen den gespeicherten Wert; leere Felder behalten den vorhandenen Wert. Die Verschlüsselung verwendet einen separaten Datenschlüssel unter `/app/data/notification-secrets.key`. Derselbe persistente Schlüssel schützt auch gespeicherte Remote-Passwörter von Mirror-Profilen. Er liegt im Datenverzeichnis, wird in Vollbackups aufgenommen und beim Restore vor Datenbank und Einstellungen wiederhergestellt. Bestehende ältere `enc:v1`-Werte werden beim Start auf das neue Format migriert, sofern sie mit dem bisherigen `APP_SECRET_KEY` noch entschlüsselt werden können.
+Unter **Betrieb -> Benachrichtigungen** können SMTP-Mail, Telegram und Discord konfiguriert werden. **Dry-Run-Jobs sind reine Testläufe und versenden grundsätzlich keine Job-Benachrichtigungen**, unabhängig davon, ob sie erfolgreich sind oder fehlschlagen. Für Healthchecks lassen sich Fehlerbenachrichtigungen und die einmalige Meldung bei erneuter Erreichbarkeit getrennt aktivieren. Geheimwerte wie SMTP-Passwort, Telegram-Bot-Token und Discord-Webhook werden nicht im Formular angezeigt. Neue Eingaben ersetzen den gespeicherten Wert; leere Felder behalten den vorhandenen Wert. Die Verschlüsselung verwendet einen separaten Datenschlüssel unter `/app/data/notification-secrets.key`. Derselbe persistente Schlüssel schützt auch gespeicherte Remote-Passwörter von Mirror-Profilen. Er liegt im Datenverzeichnis, wird in Vollbackups aufgenommen und beim Restore gemeinsam mit Datenbank und Einstellungen wiederhergestellt. Bestehende ältere `enc:v1`-Werte werden beim Start auf das neue Format migriert, sofern sie mit dem bisherigen `APP_SECRET_KEY` noch entschlüsselt werden können.
 
 ## Systembereiche
 
@@ -581,7 +592,7 @@ Beide Eingaben werden serverseitig validiert. Fehler in einem Block verändern d
 
 ### Backup / Wiederherstellen
 
-Erstellt und verwaltet WebUI-Vollbackups. Neue Backups werden als `.dmmbackup` mit AES-256-GCM verschlüsselt; das notwendige Backup-Passwort muss mindestens zwölf Zeichen lang sein, wird nicht gespeichert und ist beim Restore erneut erforderlich. Enthalten sind Datenbank, Einstellungen, der separate Verschlüsselungs-Schlüssel für Benachrichtigungs- und Mirror-Zugangsdaten, Keyrings, Import-Skripte, Benutzerskripte sowie die verwalteten SSH-Privatschlüssel und `known_hosts`. Beim Restore wird der Verschlüsselungs-Schlüssel vor Datenbank und `settings.json` eingespielt. SSH-Verzeichnisse werden mit Modus `0700`, private Schlüssel und `known_hosts` mit `0600` wiederhergestellt. Vor dem Backup werden gespeicherte Geheimwerte geprüft; bei nicht entschlüsselbaren Werten wird das Backup abgebrochen. Alte unverschlüsselte `.zip`-Backups bleiben lesbar, werden in der Oberfläche jedoch deutlich als Legacy-Backup markiert. Der Restore begrenzt Anzahl, Einzelgröße, Gesamtgröße und Kompressionsverhältnis der Einträge und weist symbolische Links sowie Sonderdateien ab. Große Mirror-Daten unter `/mirror` werden bewusst nicht gesichert.
+Erstellt und verwaltet WebUI-Vollbackups. Neue Backups werden als `.dmmbackup` mit AES-256-GCM verschlüsselt; das notwendige Backup-Passwort muss mindestens zwölf Zeichen lang sein, wird nicht gespeichert und ist beim Restore erneut erforderlich. Enthalten sind Datenbank, Einstellungen, der separate Verschlüsselungs-Schlüssel für Benachrichtigungs- und Mirror-Zugangsdaten, Keyrings, Import-Skripte, Benutzerskripte sowie die verwalteten SSH-Privatschlüssel und `known_hosts`. Beim Restore wird der Verschlüsselungs-Schlüssel gemeinsam mit Datenbank und `settings.json` eingespielt. SSH-Verzeichnisse werden mit Modus `0700`, private Schlüssel und `known_hosts` mit `0600` wiederhergestellt. Vor dem Backup werden gespeicherte Geheimwerte geprüft; bei nicht entschlüsselbaren Werten wird das Backup abgebrochen. Alte unverschlüsselte `.zip`-Backups bleiben lesbar, werden in der Oberfläche jedoch deutlich als Legacy-Backup markiert. Der Restore begrenzt Anzahl, Einzelgröße, Gesamtgröße und Kompressionsverhältnis der Einträge und weist symbolische Links sowie Sonderdateien ab. Große Mirror-Daten unter `/mirror` werden bewusst nicht gesichert.
 
 ### Konfig Export/Import
 
@@ -599,7 +610,7 @@ user   rein betrachtender Zugriff
 Normale Benutzer dürfen keine kritischen Änderungen durchführen und keine Jobs starten oder stoppen. Im Bereich **System -> Benutzerverwaltung** befinden sich zusätzlich der eigene Admin-Zugang, die Passwortänderung und der Hinweis zum Shell-Notfallskript. Sprache und Darstellung können beim Anlegen oder Bearbeiten jedes Benutzers individuell gesetzt werden.
 
 
-Beim Zusammenführen eines Vollbackups mit einer vorhandenen Installation müssen die Verschlüsselungsschlüssel zusammenpassen, solange vorhandene verschlüsselte Zugangsdaten erhalten bleiben. Ein inkompatibles Zusammenführen wird ab v1.0.4 vor der Änderung abgelehnt. Ein Datenbankfehler beim Vollrestore rollt den gesamten Tabellenimport zurück; Dateiablage und Datenbank bilden weiterhin keine gemeinsame Transaktion. Restore nur bei angehaltenen Jobs und ohne gleichzeitige Verwaltungsänderungen durchführen.
+Beim Zusammenführen eines Vollbackups mit einer vorhandenen Installation müssen die Verschlüsselungsschlüssel zusammenpassen, solange vorhandene verschlüsselte Zugangsdaten erhalten bleiben. Ein inkompatibles Zusammenführen wird ab v1.0.4 vor der Änderung abgelehnt. Vor der Wiederherstellung müssen laufende und wartende Jobs und Prüfungen abgeschlossen sein. Währenddessen antwortet die Anwendung auf neue Anfragen mit HTTP 503. Plane im Datenverzeichnis zusätzlichen Platz für eine geschützte Kopie der Einstellungen, Schlüssel und Skripte ein. Bei einem abgefangenen Fehler setzt die Anwendung die SQLite-Transaktion zurück und stellt geänderte Dateien aus dieser Kopie wieder her. Scheitert auch das Zurücksetzen, bleibt die Kopie unter `restore-recovery-*` zur manuellen Wiederherstellung erhalten. Ein Stromausfall oder ein Prozessabbruch kann diesen Ablauf unterbrechen. Halte ein separates Vollbackup bereit.
 
 ### API
 

@@ -22,6 +22,8 @@ Keine `*.en.md`-Dateien anlegen. Wird eine Informationsdatei ergänzt oder geän
 
 ## Lokale Prüfungen
 
+Mit `python scripts/check_release.py` prüfst du den letzten Commit in einem temporären Verzeichnis. Der Aufruf meldet Commit und SHA-256 des Test-ZIPs und führt Repository-Prüfung, Syntaxprüfungen und Tests aus. Mit `--compose` prüfst du alle Compose-Varianten. Mit `--upgrade-from v1.0.8` testest du zusätzlich das Datei-Update von einem vertrauenswürdigen früheren Git-Stand. Beide Optionen benötigen Docker Compose. Die Prüfung veröffentlicht nichts und startet keine Container.
+
 Python 3.13 verwenden und die gesperrten Produktionsabhängigkeiten sowie Entwicklungswerkzeuge installieren:
 
 ```bash
