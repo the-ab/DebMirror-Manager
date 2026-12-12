@@ -259,3 +259,47 @@ def test_old_healthcheck_defaults_and_config(monkeypatch):
         {**old, "failure_threshold": 3, "recovery_threshold": 2}]}, replace_existing=True)
     assert app.get_healthcheck(cid)["failure_threshold"] == 3
     assert app.get_healthcheck(cid)["recovery_threshold"] == 2
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_restore_file_failure_reverts_db_files_and_settings(monkeypatch, replace):
+    mirrors(1)
+    app.save_settings({"job_list_limit": 120})
+    app.encrypt_secret("test")
+    key = app.NOTIFICATION_SECRET_KEY_PATH.read_bytes()
+    target = app.USER_SCRIPT_DIR / "test.sh"
+    target.write_text("#!/bin/sh\nexit 0\n")
+    backup = app.create_full_backup(backup_password="test-only-restore-password")
+    with app.db() as con:
+        con.execute("UPDATE mirrors SET name='newer'")
+    app.save_settings({"job_list_limit": 180})
+    target.write_text("changed")
+    extra = app.USER_SCRIPT_DIR / "other"
+    extra.write_text("keep")
+    copy = app.shutil.copy2
+
+    def fail(src, dst, **kwargs):
+        if dst == target and "restore-tmp" in src.parts:
+            raise OSError("test I/O failure")
+        return copy(src, dst, **kwargs)
+
+    monkeypatch.setattr(app.shutil, "copy2", fail)
+    with pytest.raises(OSError, match="test I/O"):
+        app.restore_full_backup_from_path(backup, replace=replace, backup_password="test-only-restore-password")
+    assert app.get_mirror(1)["name"] == "newer"
+    assert app.load_settings()["job_list_limit"] == 180
+    assert target.read_text() == "changed" and extra.read_text() == "keep"
+    assert app.NOTIFICATION_SECRET_KEY_PATH.read_bytes() == key
+    assert not list(app.APP_DATA_DIR.glob("restore-recovery-*"))
+    assert app._RESTORE_DB.get() is None and not app._RESTORING
+
+
+def test_restore_gate_blocks_job_and_concurrent_request(client):
+    with app.exclusive_restore():
+        assert client.get("/login").status_code == 503
+    assert client.get("/login").status_code in (200, 302)
+    job()
+    with pytest.raises(ValueError, match="Jobs"):
+        with app.exclusive_restore():
+            pytest.fail("active jobs must block a restore")
+    assert not app._RESTORING

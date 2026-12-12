@@ -47,6 +47,7 @@ except Exception:  # pragma: no cover
 
 from flask import (
     Flask,
+    has_request_context,
     Response,
     abort,
     g,
@@ -375,8 +376,16 @@ def is_scheduled_job_source(source: str) -> bool:
 # Database
 # ---------------------------------------------------------------------------
 
+_RESTORE_DB = ContextVar("restore_db", default=None)
+
+
 @contextmanager
 def db() -> Iterator[sqlite3.Connection]:
+    # Nested configuration imports and event writes join the restore transaction.
+    existing = _RESTORE_DB.get()
+    if existing is not None:
+        yield existing
+        return
     # SQLite wird von WebUI, Scheduler und laufenden Job-Threads parallel genutzt.
     # Ein großzügiger Busy-Timeout verhindert "database is locked" bei kurzen
     # Schreibkollisionen, ohne die Anwendung unnötig komplex zu machen.
@@ -2071,6 +2080,30 @@ def csrf_token() -> str:
         token = secrets.token_urlsafe(32)
         session["_csrf_token"] = token
     return token
+
+
+_REQUEST_GATE = threading.Lock()
+_ACTIVE_REQUESTS = 0
+_RESTORING = False
+
+
+@app.before_request
+def register_request():
+    global _ACTIVE_REQUESTS
+    with _REQUEST_GATE:
+        if _RESTORING:
+            return Response("Restore in progress", status=503, mimetype="text/plain",
+                            headers={"Retry-After": "5"})
+        _ACTIVE_REQUESTS += 1
+        g.registered_request = True
+
+
+@app.teardown_request
+def unregister_request(_error):
+    global _ACTIVE_REQUESTS
+    if g.pop("registered_request", False):
+        with _REQUEST_GATE:
+            _ACTIVE_REQUESTS -= 1
 
 
 @app.before_request
@@ -9084,8 +9117,8 @@ def job_stream(job_id: int):
                 if not row:
                     yield "event: error\ndata: Job nicht gefunden\n\n"
                     break
-                path = Path(row["log_path"])
-                if path.exists():
+                path = safe_job_log_path(row["log_path"])
+                if path and path.is_file():
                     try:
                         current_size = path.stat().st_size
                         if position > current_size:
@@ -12691,7 +12724,8 @@ def safe_extract_zip_to_tmp(uploaded_path: Path) -> Path:
 
 
 def copy_table_rows(src_db: Path, table: str, replace: bool = False, *, destination: Optional[sqlite3.Connection] = None) -> int:
-    allowed_tables = {"mirrors", "healthchecks", "job_schedules", "users", "api_tokens"}
+    allowed_tables = {"mirrors", "healthchecks", "job_schedules", "users", "api_tokens",
+                      "schedule_dispatches", "healthcheck_history"}
     if table not in allowed_tables:
         raise ValueError("Nicht erlaubte Backup-Tabelle.")
     src = sqlite3.connect(src_db.resolve().as_uri() + "?mode=ro", uri=True)
@@ -12699,6 +12733,8 @@ def copy_table_rows(src_db: Path, table: str, replace: bool = False, *, destinat
     try:
         src_cols_rows = src.execute(f"PRAGMA table_info({table})").fetchall()
         if not src_cols_rows:
+            if table in {"schedule_dispatches", "healthcheck_history"}:
+                return 0
             raise ValueError("Backup-Datenbank enthält nicht alle benötigten Tabellen.")
         src_cols = [r["name"] for r in src_cols_rows]
         rows = [dict(r) for r in src.execute(f"SELECT * FROM {table}").fetchall()]
@@ -12725,6 +12761,97 @@ def copy_table_rows(src_db: Path, table: str, replace: bool = False, *, destinat
         return count
 
 
+@contextmanager
+def exclusive_restore():
+    global _RESTORING
+    own_request = int(has_request_context() and bool(g.get("registered_request")))
+    with _REQUEST_GATE:
+        if _RESTORING or _ACTIVE_REQUESTS > own_request:
+            raise ValueError("Andere Anfragen sind aktiv. Bitte Wiederherstellung später erneut starten.")
+        _RESTORING = True
+    try:
+        with SCHEDULER_LOCK, JOB_TRANSITION_LOCK, HEALTHCHECK_LOCK, SETTINGS_LOCK:
+            if HEALTHCHECK_RUNNING or queued_or_active_jobs_count():
+                raise ValueError("Bitte vor der Wiederherstellung laufende und wartende Jobs und Prüfungen abschließen.")
+            yield
+    finally:
+        with _REQUEST_GATE:
+            _RESTORING = False
+
+
+def restore_previous_files(previous):
+    # Keep bind-mount roots in place. Attempt every target even on I/O errors.
+    failures = []
+    for path, saved, directory in previous:
+        try:
+            if directory:
+                if path.exists():
+                    for entry in path.iterdir():
+                        if entry.is_symlink() or not entry.is_dir():
+                            entry.unlink()
+                        else:
+                            shutil.rmtree(entry)
+                if saved.exists():
+                    shutil.copytree(saved, path, dirs_exist_ok=True, symlinks=True)
+                elif path.exists():
+                    path.rmdir()
+            elif saved.exists():
+                shutil.copy2(saved, path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            failures.append(exc)
+    if failures:
+        raise failures[0]
+
+
+@contextmanager
+def restore_transaction():
+    # The rollback copy contains private data. Never place it in the extract
+    # directory, which is deleted unconditionally on return.
+    recovery = Path(tempfile.mkdtemp(prefix="restore-recovery-", dir=APP_DATA_DIR))
+    retain = False
+    previous = []
+    try:
+        roots = (SETTINGS_PATH, NOTIFICATION_SECRET_KEY_PATH, APP_KEYRING_DIR,
+                 IMPORT_SCRIPT_DIR, USER_SCRIPT_DIR, SSH_DIR)
+        for index, path in enumerate(roots):
+            directory = index >= 2
+            saved = recovery / str(index)
+            if path.is_symlink() or path.resolve() in recovery.resolve().parents:
+                raise ValueError("Ungültiges Wiederherstellungsziel.")
+            if path.exists():
+                if directory:
+                    if any(item.is_symlink() for item in path.rglob("*")):
+                        raise ValueError("Wiederherstellungsziel enthält symbolische Links.")
+                    shutil.copytree(path, saved, symlinks=True)
+                else:
+                    shutil.copy2(path, saved)
+            previous.append((path, saved, directory))
+        changed = set()
+        try:
+            with db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                token = _RESTORE_DB.set(con)
+                try:
+                    yield changed
+                finally:
+                    _RESTORE_DB.reset(token)
+        except BaseException:
+            try:
+                restore_previous_files(item for item in previous if item[0] in changed)
+            except OSError as exc:
+                retain = True
+                raise RuntimeError(f"Dateien konnten nicht vollständig zurückgesetzt werden. Lokale Sicherung: {recovery}") from exc
+            raise
+    finally:
+        if not retain:
+            try:
+                shutil.rmtree(recovery)
+            except OSError as exc:
+                log_webui_exception("cleanup restore recovery", exc)
+
+
 def restore_full_backup_from_path(zip_path: Path, replace: bool = False, include_users: bool = True, include_api_tokens: bool = False, backup_password: str = "") -> Dict[str, int]:
     source_path = zip_path
     working_path = decrypt_backup_to_zip(source_path, backup_password)
@@ -12745,136 +12872,139 @@ def restore_full_backup_from_path(zip_path: Path, replace: bool = False, include
         config_path = tmp / "config_export.json"
         if not db_snapshot.is_file() and not config_path.is_file():
             raise ValueError("Backup enthält keine Datenbank oder Konfiguration.")
-        # Validate the key before touching data; install it only after the
-        # database import succeeds so a rejected snapshot keeps the old key.
-        restored_secret_key = tmp / "secrets" / "notification-secrets.key"
-        if restored_secret_key.exists():
-            key_bytes = restored_secret_key.read_bytes().strip()
-            if Fernet is None:
-                raise ValueError("Verschlüsselungsbibliothek fehlt; Benachrichtigungs-Schlüssel kann nicht geprüft werden.")
-            try:
-                Fernet(key_bytes)
-            except Exception as exc:
-                raise ValueError("Benachrichtigungs-Schlüssel im Backup ist ungültig.") from exc
-            if not replace and NOTIFICATION_SECRET_KEY_PATH.exists() and NOTIFICATION_SECRET_KEY_PATH.read_bytes().strip() != key_bytes:
-                notify = load_settings().get("notify") or {}
-                has_notification_secrets = isinstance(notify, dict) and any(str(notify.get(field) or "").startswith(SECRET_PREFIX) for field in SECRET_FIELDS)
-                with db() as con:
-                    has_mirror_secrets = con.execute("SELECT 1 FROM mirrors WHERE remote_password_enc LIKE ? LIMIT 1", (SECRET_PREFIX + "%",)).fetchone() is not None
-                if has_notification_secrets or has_mirror_secrets:
-                    raise ValueError("Backup mit anderem Verschlüsselungsschlüssel kann nicht mit vorhandenen verschlüsselten Zugangsdaten zusammengeführt werden.")
-        if db_snapshot.exists():
-            # All restored tables and removals belong to one transaction.
-            # A bad row in any later table must roll back the earlier tables.
-            with db() as con:
-                if replace:
-                    if include_api_tokens:
-                        con.execute("DELETE FROM api_tokens")
-                    if include_users:
-                        con.execute("DELETE FROM users")
-                    con.execute("DELETE FROM job_schedules")
-                    con.execute("DELETE FROM healthchecks")
-                    con.execute("DELETE FROM mirrors")
-                result["mirrors"] = copy_table_rows(db_snapshot, "mirrors", destination=con)
-                result["healthchecks"] = copy_table_rows(db_snapshot, "healthchecks", destination=con)
-                result["schedules"] = copy_table_rows(db_snapshot, "job_schedules", destination=con)
-                if include_users:
-                    result["users"] = copy_table_rows(db_snapshot, "users", destination=con)
-                if include_api_tokens:
-                    result["api_tokens"] = copy_table_rows(db_snapshot, "api_tokens", destination=con)
-        else:
-            if config_path.exists():
-                imported = import_config_data(json.loads(config_path.read_text(encoding="utf-8")), replace_existing=replace)
-                result["mirrors"] = imported.get("mirrors", 0)
-                result["healthchecks"] = imported.get("healthchecks", 0)
-                result["settings"] = imported.get("settings", 0)
-        if restored_secret_key.exists():
-            APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp_key = NOTIFICATION_SECRET_KEY_PATH.with_suffix(".restore-tmp")
-            try:
-                tmp_key.write_bytes(key_bytes + b"\n")
-                secure_chmod(tmp_key, 0o600)
-                tmp_key.replace(NOTIFICATION_SECRET_KEY_PATH)
-                secure_chmod(NOTIFICATION_SECRET_KEY_PATH, 0o600)
-            finally:
-                tmp_key.unlink(missing_ok=True)
-            result["secret_key"] = 1
-        if (tmp / "settings.json").exists():
-            shutil.copy2(tmp / "settings.json", SETTINGS_PATH)
-            secure_chmod(SETTINGS_PATH, 0o600)
-            result["settings"] += 1
-        permission_map: Dict[str, int] = {}
-        permissions_path = tmp / "permissions.json"
-        if permissions_path.exists():
-            try:
-                raw_permissions = json.loads(permissions_path.read_text(encoding="utf-8"))
-                if isinstance(raw_permissions, dict):
-                    for arcname, mode in raw_permissions.items():
-                        if isinstance(arcname, str):
-                            permission_map[arcname] = int(mode) & 0o700
-            except Exception as exc:
-                add_event("warning", f"Dateirechte-Metadaten im Backup konnten nicht gelesen werden: {exc}")
-        for folder, dest, key, arc_prefix in [
-            (tmp / "keyrings", APP_KEYRING_DIR, "keyrings", "keyrings"),
-            (tmp / "import-scripts", IMPORT_SCRIPT_DIR, "import_scripts", "import-scripts"),
-            (tmp / "user-scripts", USER_SCRIPT_DIR, "user_scripts", "user-scripts"),
-            (tmp / "ssh", SSH_DIR, "ssh_files", "ssh"),
-        ]:
-            if folder.exists():
-                if replace and dest.exists():
-                    for pth in dest.iterdir():
-                        if pth.is_file() or pth.is_symlink():
-                            pth.unlink()
-                        elif pth.is_dir():
-                            shutil.rmtree(pth)
-                dest.mkdir(parents=True, exist_ok=True)
-                for src in folder.rglob("*"):
-                    if src.is_file():
-                        rel = src.relative_to(folder)
-                        out = dest / rel
-                        out.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(src, out)
-                        arcname = f"{arc_prefix}/{rel.as_posix()}"
-                        mode = permission_map.get(arcname)
-                        if mode is None:
-                            # Backups before v0.1.68 have no permissions.json, but
-                            # their ZIP entries usually still contain Unix modes.
-                            mode = stat.S_IMODE(src.stat().st_mode) & 0o700
-                        if key == "user_scripts" and not (mode & 0o111):
-                            # Compatibility fallback for backups produced or
-                            # repacked on systems that stripped Unix ZIP attrs.
-                            try:
-                                first_line = src.open("rb").readline(256)
-                            except OSError:
-                                first_line = b""
-                            if first_line.startswith(b"#!"):
-                                mode |= 0o700
-                        if mode:
-                            try:
-                                out.chmod((mode & 0o700) or 0o600)
-                                result["permissions"] += 1
-                            except OSError:
-                                pass
-                        result[key] += 1
-        if SSH_DIR.exists():
-            try:
-                SSH_DIR.chmod(0o700)
-                SSH_KEY_DIR.mkdir(parents=True, exist_ok=True)
-                SSH_KEY_DIR.chmod(0o700)
-                for key_path in SSH_KEY_DIR.iterdir():
-                    if key_path.is_file() and not key_path.is_symlink():
-                        key_path.chmod(0o600)
-                if SSH_KNOWN_HOSTS_PATH.exists():
-                    SSH_KNOWN_HOSTS_PATH.chmod(0o600)
-            except OSError:
-                pass
-        migrate_notification_secret_storage()
-        secret_status = notification_secret_storage_status()
-        if secret_status["unreadable_fields"]:
-            add_event("warning", "Backup wiederhergestellt, aber Benachrichtigungs-Geheimwerte konnten nicht vollständig entschlüsselt werden.")
-        ensure_secure_runtime_permissions()
-        add_event("warning", f"Backup wiederhergestellt: {source_path.name}")
-        return result
+        with exclusive_restore():
+            # Validate the key before touching data; install it only after the
+            # database import succeeds so a rejected snapshot keeps the old key.
+            restored_secret_key = tmp / "secrets" / "notification-secrets.key"
+            if restored_secret_key.exists():
+                key_bytes = restored_secret_key.read_bytes().strip()
+                if Fernet is None:
+                    raise ValueError("Verschlüsselungsbibliothek fehlt; Benachrichtigungs-Schlüssel kann nicht geprüft werden.")
+                try:
+                    Fernet(key_bytes)
+                except Exception as exc:
+                    raise ValueError("Benachrichtigungs-Schlüssel im Backup ist ungültig.") from exc
+                if not replace and NOTIFICATION_SECRET_KEY_PATH.exists() and NOTIFICATION_SECRET_KEY_PATH.read_bytes().strip() != key_bytes:
+                    notify = load_settings().get("notify") or {}
+                    has_notification_secrets = isinstance(notify, dict) and any(str(notify.get(field) or "").startswith(SECRET_PREFIX) for field in SECRET_FIELDS)
+                    with db() as con:
+                        has_mirror_secrets = con.execute("SELECT 1 FROM mirrors WHERE remote_password_enc LIKE ? LIMIT 1", (SECRET_PREFIX + "%",)).fetchone() is not None
+                    if has_notification_secrets or has_mirror_secrets:
+                        raise ValueError("Backup mit anderem Verschlüsselungsschlüssel kann nicht mit vorhandenen verschlüsselten Zugangsdaten zusammengeführt werden.")
+            with restore_transaction() as changed:
+                if db_snapshot.exists():
+                    # All restored tables and removals belong to one transaction.
+                    # A bad row in any later table must roll back the earlier tables.
+                    with db() as con:
+                        if replace:
+                            if include_api_tokens:
+                                con.execute("DELETE FROM api_tokens")
+                            if include_users:
+                                con.execute("DELETE FROM users")
+                            con.execute("DELETE FROM job_schedules")
+                            con.execute("DELETE FROM healthchecks")
+                            con.execute("DELETE FROM mirrors")
+                        result["mirrors"] = copy_table_rows(db_snapshot, "mirrors", destination=con)
+                        result["healthchecks"] = copy_table_rows(db_snapshot, "healthchecks", destination=con)
+                        result["schedules"] = copy_table_rows(db_snapshot, "job_schedules", destination=con)
+                        copy_table_rows(db_snapshot, "schedule_dispatches", destination=con)
+                        if replace:
+                            copy_table_rows(db_snapshot, "healthcheck_history", destination=con)
+                        if include_users:
+                            result["users"] = copy_table_rows(db_snapshot, "users", destination=con)
+                        if include_api_tokens:
+                            result["api_tokens"] = copy_table_rows(db_snapshot, "api_tokens", destination=con)
+                else:
+                    if config_path.exists():
+                        changed.add(SETTINGS_PATH)
+                        imported = import_config_data(json.loads(config_path.read_text(encoding="utf-8")), replace_existing=replace)
+                        result["mirrors"] = imported.get("mirrors", 0)
+                        result["healthchecks"] = imported.get("healthchecks", 0)
+                        result["settings"] = imported.get("settings", 0)
+                changed.update((SETTINGS_PATH, NOTIFICATION_SECRET_KEY_PATH))
+                if restored_secret_key.exists():
+                    APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+                    tmp_key = NOTIFICATION_SECRET_KEY_PATH.with_suffix(f".{secrets.token_hex(8)}.restore-tmp")
+                    try:
+                        tmp_key.write_bytes(key_bytes + b"\n")
+                        secure_chmod(tmp_key, 0o600)
+                        tmp_key.replace(NOTIFICATION_SECRET_KEY_PATH)
+                        secure_chmod(NOTIFICATION_SECRET_KEY_PATH, 0o600)
+                    finally:
+                        tmp_key.unlink(missing_ok=True)
+                    result["secret_key"] = 1
+                if (tmp / "settings.json").exists():
+                    save_settings(json.loads(settings_file.read_text(encoding="utf-8")))
+                    result["settings"] += 1
+                permission_map: Dict[str, int] = {}
+                permissions_path = tmp / "permissions.json"
+                if permissions_path.exists():
+                    try:
+                        raw_permissions = json.loads(permissions_path.read_text(encoding="utf-8"))
+                        if isinstance(raw_permissions, dict):
+                            for arcname, mode in raw_permissions.items():
+                                if isinstance(arcname, str):
+                                    permission_map[arcname] = int(mode) & 0o700
+                    except Exception as exc:
+                        add_event("warning", f"Dateirechte-Metadaten im Backup konnten nicht gelesen werden: {exc}")
+                for folder, dest, key, arc_prefix in [
+                    (tmp / "keyrings", APP_KEYRING_DIR, "keyrings", "keyrings"),
+                    (tmp / "import-scripts", IMPORT_SCRIPT_DIR, "import_scripts", "import-scripts"),
+                    (tmp / "user-scripts", USER_SCRIPT_DIR, "user_scripts", "user-scripts"),
+                    (tmp / "ssh", SSH_DIR, "ssh_files", "ssh"),
+                ]:
+                    if folder.exists():
+                        changed.add(dest)
+                        if replace and dest.exists():
+                            for pth in dest.iterdir():
+                                if pth.is_file() or pth.is_symlink():
+                                    pth.unlink()
+                                elif pth.is_dir():
+                                    shutil.rmtree(pth)
+                        dest.mkdir(parents=True, exist_ok=True)
+                        for src in folder.rglob("*"):
+                            if src.is_file():
+                                rel = src.relative_to(folder)
+                                out = dest / rel
+                                out.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(src, out)
+                                arcname = f"{arc_prefix}/{rel.as_posix()}"
+                                mode = permission_map.get(arcname)
+                                if mode is None:
+                                    # Backups before v0.1.68 have no permissions.json, but
+                                    # their ZIP entries usually still contain Unix modes.
+                                    mode = stat.S_IMODE(src.stat().st_mode) & 0o700
+                                if key == "user_scripts" and not (mode & 0o111):
+                                    # Compatibility fallback for backups produced or
+                                    # repacked on systems that stripped Unix ZIP attrs.
+                                    try:
+                                        with src.open("rb") as stream:
+                                            first_line = stream.readline(256)
+                                    except OSError:
+                                        first_line = b""
+                                    if first_line.startswith(b"#!"):
+                                        mode |= 0o700
+                                if mode:
+                                    out.chmod((mode & 0o700) or 0o600)
+                                    result["permissions"] += 1
+                                result[key] += 1
+                if SSH_DIR.exists():
+                    changed.add(SSH_DIR)
+                    SSH_DIR.chmod(0o700)
+                    SSH_KEY_DIR.mkdir(parents=True, exist_ok=True)
+                    SSH_KEY_DIR.chmod(0o700)
+                    for key_path in SSH_KEY_DIR.iterdir():
+                        if key_path.is_file() and not key_path.is_symlink():
+                            key_path.chmod(0o600)
+                    if SSH_KNOWN_HOSTS_PATH.exists():
+                        SSH_KNOWN_HOSTS_PATH.chmod(0o600)
+                migrate_notification_secret_storage()
+                secret_status = notification_secret_storage_status()
+                if secret_status["unreadable_fields"] or secret_status.get("unreadable_mirror_passwords"):
+                    raise ValueError("Wiederhergestellte Zugangsdaten konnten nicht entschlüsselt werden.")
+                ensure_secure_runtime_permissions()
+                add_event("warning", f"Backup wiederhergestellt: {source_path.name}")
+                return result
     finally:
         if tmp is not None:
             shutil.rmtree(tmp, ignore_errors=True)
