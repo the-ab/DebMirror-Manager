@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+from functools import lru_cache
 import re
 from html.parser import HTMLParser
 from typing import Dict, Iterable, List, Tuple
@@ -1161,6 +1162,8 @@ class _HTMLTranslator(HTMLParser):
     def __init__(self, language: str):
         super().__init__(convert_charrefs=False)
         self.language = language
+        # The cache belongs to one response and never retains text across users.
+        self.translate = lru_cache(maxsize=1024)(translate_text)
         self.parts: List[str] = []
         self.skip_depth = 0
         self.skip_tags: List[str] = []
@@ -1188,7 +1191,7 @@ class _HTMLTranslator(HTMLParser):
         translated_attrs: List[Tuple[str, str | None]] = []
         for name, value in attrs:
             if value is not None and name in self.TRANSLATED_ATTRS and not (self.skip_depth or skip_requested):
-                value = translate_text(value, self.language)
+                value = self.translate(value, self.language)
             if tag == "html" and name == "lang":
                 value = self.language
             translated_attrs.append((name, value))
@@ -1203,7 +1206,7 @@ class _HTMLTranslator(HTMLParser):
         translated_attrs: List[Tuple[str, str | None]] = []
         for name, value in attrs:
             if value is not None and name in self.TRANSLATED_ATTRS and not (self.skip_depth or skip_requested):
-                value = translate_text(value, self.language)
+                value = self.translate(value, self.language)
             translated_attrs.append((name, value))
         self.parts.append(f"<{tag}{self._attrs(translated_attrs)}>")
 
@@ -1214,7 +1217,7 @@ class _HTMLTranslator(HTMLParser):
             self.skip_depth = max(0, self.skip_depth - 1)
 
     def handle_data(self, data: str) -> None:
-        self.parts.append(data if self.skip_depth else translate_text(data, self.language))
+        self.parts.append(data if self.skip_depth else self.translate(data, self.language))
 
     def handle_entityref(self, name: str) -> None:
         self.parts.append(f"&{name};")

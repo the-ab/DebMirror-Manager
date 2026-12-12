@@ -93,3 +93,97 @@ def test_dry_run_diagnosis_before_network():
     assert app.classify_job_error(msg, 25)["type"] == "rsync-dry-run"
     assert not app.classify_job_error(msg, 0)["type"]
     assert app.classify_job_error("rsync error: error in socket IO", 25)["type"] == "network"
+
+
+def test_concurrent_layout_and_preferences(monkeypatch):
+    loading = threading.Event()
+    release = threading.Event()
+    read = app.load_settings
+
+    def controlled_read():
+        values = read()
+        if not loading.is_set():
+            loading.set()
+            assert release.wait(2)
+        return values
+
+    monkeypatch.setattr(app, "load_settings", controlled_read)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(app.save_dashboard_layout_settings, {})
+        assert loading.wait(2)
+        second = pool.submit(app.save_app_setting_values, {"job_list_limit": 83})
+        release.set()
+        first.result()
+        second.result()
+    assert "dashboard_layout" in read() and read()["job_list_limit"] == 83
+    assert app.log_retention_days() == app.log_retention_days()
+
+
+@pytest.mark.parametrize("language", ["en", "de"])
+def test_dashboard_query_count_is_bounded(client, monkeypatch, language):
+    user = make_user("overview")
+    app.update_user_preferences(user["id"], language, "dark")
+    authenticate(client, user)
+    mirrors(20)
+    app.save_settings({"log_retention_days": 31})
+    for i in range(1, 21):
+        job("success", mid=i)
+    queries = []
+    connect = app.sqlite3.connect
+
+    def traced(*args, **kwargs):
+        con = connect(*args, **kwargs)
+        con.set_trace_callback(lambda q: queries.append(q) if q.strip().startswith("SELECT") else None)
+        return con
+
+    monkeypatch.setattr(app.sqlite3, "connect", traced)
+    response = client.get("/")
+    assert response.status_code == 200 and b"demo20" in response.data
+    assert len(queries) < 40
+    assert app._OVERVIEW.get() is None
+
+
+def test_overview_matches_live_data():
+    mirrors(2)
+    real = job("success", mid=1)
+    job("success", dry=1, mid=1)
+    job("starting", mid=2)
+    now = app.now_iso()
+    with app.db() as con:
+        con.execute("UPDATE jobs SET finished_at=? WHERE id=?", (now, real))
+        for mid, name in [(1, "local"), (None, "all")]:
+            con.execute("INSERT INTO job_schedules(name,mirror_id,created_at,updated_at) VALUES (?,?,?,?)",
+                        (name, mid, now, now))
+        con.execute("""INSERT INTO job_schedules(name,job_kind,script_selection,script_names,created_at,updated_at)
+                     VALUES ('picked','script','selected','item,other',?,?)""", (now, now))
+        con.execute("""INSERT INTO jobs(mirror_name,job_type,script_name,status,started_at,log_path)
+                     VALUES ('Demo','script','item','running',?,'demo')""", (now,))
+
+    def gather():
+        return (app.get_last_job(1), app.get_running_job_for_mirror(2),
+                app.latest_size_changing_job_finished_at(mirror_id=1),
+                app.list_relevant_schedules_for_mirror(1), app.list_relevant_schedules_for_script("item"),
+                app.get_last_job_for_script("item"), app.get_running_job_for_script("item"))
+
+    assert app.with_overview(gather)() == gather()
+    assert gather()[2] == now
+
+
+def test_starting_stream_and_resume(client):
+    authenticate(client, make_user("stream"))
+    jid = job("starting")
+    path = app.APP_LOG_DIR / "demo.log"
+    path.write_text("abc" + "ä" * 80000)
+    with patch.object(app.time, "sleep"):
+        response = client.get(f"/jobs/{jid}/stream", headers={"Last-Event-ID": "3"}, buffered=False)
+        try:
+            stream = iter(response.response)
+            first = next(stream)
+            assert b"abc" not in first and b"id: 131075" in first and b"event: log" in first
+            assert b"event: log" in next(stream)
+            assert b"starting" in next(stream)
+            with app.db() as con:
+                con.execute("UPDATE jobs SET status='success' WHERE id=?", (jid,))
+            assert b"success" in next(stream)
+        finally:
+            response.close()
