@@ -2,13 +2,12 @@
 
 DebMirror Manager ist eine Docker-basierte WebUI für lokale APT-Repository-Spiegel. Der Schwerpunkt liegt auf `debmirror`; zusätzlich können eigene Benutzerskripte wie `lftp`-, `rsync`- oder Hersteller-Sync-Skripte als Jobs ausgeführt, geplant und überwacht werden.
 
-Aktuelle Version: **1.1.0**
+Aktuelle Version: **1.1.1**
 
-Version 1.1.0 prüft vor dem erfolgreichen Abschluss eines Mirror-Jobs die Metadaten gegen die signierten Release-Dateien.
-
-- Der Manager prüft die Größe und die SHA256- und SHA512-Prüfsummen der gespiegelten Indizes, soweit im signierten Release vorhanden. Die Prüfung umfasst auch wiederverwendete Dateien.
-- Fehlende oder abweichende Downloads lädt er über `by-hash` nach. Die Ersatzdatei wird vor dem Austausch geprüft.
-- Ungültige Signaturen, ungelöste Abweichungen und fehlgeschlagene Paketnachprüfungen setzen den Job auf `error`. Das gilt auch bei Exit-Code 0 von `debmirror`.
+- Die Abschlussprüfung berücksichtigt die GPG-Einstellungen jedes Profils. Mit `--no-check-gpg` prüft der Manager Dateigrößen und Prüfsummen aus `Release` ohne Signaturprüfung.
+- `--ignore-release-gpg` erlaubt fehlende Signaturen. Vorhandene Signaturen müssen gültig sein.
+- Fehlt die Release-Datei beim Abruf, warnt der Manager mit `--ignore-missing-release` und überspringt die Indexprüfung nur für die betroffene Distribution.
+- Die Reparatur über `by-hash` bleibt bei vorhandenen Prüfsummen aktiv. Ungelöste Abweichungen und fehlgeschlagene Paketnachprüfungen führen weiterhin zum Fehlerstatus.
 
 ## Projektstatus, Unabhängigkeit und Lizenz
 
@@ -53,7 +52,7 @@ DebMirror Manager kann entweder lokal aus dem Release-ZIP gebaut oder direkt als
 ### Variante A: Lokaler Build aus dem Release-ZIP
 
 ```bash
-unzip debmirror-manager-v1.1.0.zip
+unzip debmirror-manager-v1.1.1.zip
 cd debmirror-manager
 chmod +x install.sh update.sh set-admin-password.sh
 ./install.sh
@@ -69,10 +68,10 @@ Das veröffentlichte Image steht unter folgenden Namen bereit:
 
 ```text
 ghcr.io/the-ab/debmirror-manager:latest
-ghcr.io/the-ab/debmirror-manager:v1.1.0
+ghcr.io/the-ab/debmirror-manager:v1.1.1
 ```
 
-`latest` folgt dem jeweils zuletzt veröffentlichten Image. Für kontrollierte Installationen und reproduzierbare Updates sollte ein konkreter Versions-Tag wie `v1.1.0` verwendet werden.
+`latest` folgt dem jeweils zuletzt veröffentlichten Image. Für kontrollierte Installationen und reproduzierbare Updates sollte ein konkreter Versions-Tag wie `v1.1.1` verwendet werden.
 
 Der Ordner `docker-compose/` enthält zwei eigenständige Varianten sowie eine vollständige Beschreibung aller ENV-Variablen:
 
@@ -136,7 +135,7 @@ WSGI_LOG_LEVEL=info
 
 Live-Logs verwenden Server-Sent Events. Heartbeats halten auch ausgabearme, lange Jobs offen; ein normales Verlassen oder Neuladen der Jobseite wird nicht als Anwendungsfehler protokolliert.
 
-Das lokal gebaute WebUI-Image besitzt fest den eindeutigen Namen `debmirror-manager:latest`. Die veröffentlichte Image-Variante verwendet dagegen `ghcr.io/the-ab/debmirror-manager:latest` beziehungsweise einen Versions-Tag wie `ghcr.io/the-ab/debmirror-manager:v1.1.0`. Die frühere automatisch erzeugte Doppelbezeichnung `debmirror-manager-debmirror-manager:latest` wird vom Wartungsskript bei späteren Rebuilds oder Updates entfernt, sofern sie nicht mehr von einem alten Container verwendet wird. Beim erstmaligen Wechsel von einem älteren Updater kann das ungenutzte Alt-Image noch vorhanden bleiben; es kann dann einmalig mit `docker image rm debmirror-manager-debmirror-manager:latest` entfernt werden.
+Das lokal gebaute WebUI-Image besitzt fest den eindeutigen Namen `debmirror-manager:latest`. Die veröffentlichte Image-Variante verwendet dagegen `ghcr.io/the-ab/debmirror-manager:latest` beziehungsweise einen Versions-Tag wie `ghcr.io/the-ab/debmirror-manager:v1.1.1`. Die frühere automatisch erzeugte Doppelbezeichnung `debmirror-manager-debmirror-manager:latest` wird vom Wartungsskript bei späteren Rebuilds oder Updates entfernt, sofern sie nicht mehr von einem alten Container verwendet wird. Beim erstmaligen Wechsel von einem älteren Updater kann das ungenutzte Alt-Image noch vorhanden bleiben; es kann dann einmalig mit `docker image rm debmirror-manager-debmirror-manager:latest` entfernt werden.
 
 ## Update
 
@@ -153,11 +152,11 @@ cp /pfad/zur/debmirror-manager-vNEU.zip.sha256 updates/
 
 `update.sh` prüft ZIP-Version und SHA-256, erstellt Sicherungen, ersetzt die Projektdateien und baut/startet die lokalen Container neu. Ab v1.0.3 werden im eigenständigen `docker-compose/`-Ordner sowohl eine vorhandene `.env` als auch `.env.no-nginx` gesichert und unverändert wiederhergestellt. Die Vorlagen, Compose-Dateien und lokalen README-Dateien werden dagegen auf den neuen Release-Stand aktualisiert.
 
-**ZIP-Update von v1.0.10 auf v1.1.0:** ZIP und SHA-Datei nach `updates/` kopieren, die Prüfsumme prüfen und den vorhandenen Updater ausführen. Vorhandene Daten und alle drei ENV-Dateien bleiben erhalten.
+**ZIP-Update von v1.1.0 auf v1.1.1:** ZIP und SHA-Datei nach `updates/` kopieren, die Prüfsumme prüfen und den vorhandenen Updater ausführen. Vorhandene Daten und alle drei ENV-Dateien bleiben erhalten.
 
 ```sh
-(cd updates && sha256sum -c debmirror-manager-v1.1.0.zip.sha256)
-bash ./update.sh --file updates/debmirror-manager-v1.1.0.zip
+(cd updates && sha256sum -c debmirror-manager-v1.1.1.zip.sha256)
+bash ./update.sh --file updates/debmirror-manager-v1.1.1.zip
 ```
 
 **Einmaliger ZIP-Übergang von v1.0.3 auf v1.0.4:** Der alte Updater kennt die neuen deutschen Richtliniendateien und `docs/` noch nicht. ZIP und SHA-Datei zunächst nach `updates/` kopieren, die Prüfsumme prüfen und dann den neuen Updater aus dem geprüften Paket verwenden. Die drei vorhandenen ENV-Dateien bleiben erhalten.
@@ -203,7 +202,7 @@ docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml pull
 docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml up -d
 ```
 
-Bei einem festen Tag wird zuerst `DMM_IMAGE_TAG=v1.1.0` beziehungsweise die gewünschte neuere Version in der verwendeten ENV-Datei eingetragen. Persistente Daten unter `DATA_PATH` und Mirror-Inhalte unter `MIRROR_PATH` bleiben beim Containerupdate erhalten.
+Bei einem festen Tag wird zuerst `DMM_IMAGE_TAG=v1.1.1` beziehungsweise die gewünschte neuere Version in der verwendeten ENV-Datei eingetragen. Persistente Daten unter `DATA_PATH` und Mirror-Inhalte unter `MIRROR_PATH` bleiben beim Containerupdate erhalten.
 
 ## Sprache und Darstellung
 
@@ -347,9 +346,15 @@ Unter **Profile → Aktionen → Mirror-Zeitabgleich** sowie in der Profil-Detai
 
 ### Abschlussprüfung der Metadaten
 
-Jeder echte Mirror-Lauf benötigt für jede gewählte Distribution ein gültiges `InRelease` oder ein signiertes `Release` mit `Release.gpg`. Der Manager prüft mit `gpgv` und dem für das Profil verwendeten Keyring. Sind beide Signaturformen vorhanden, müssen beide gültig sein und denselben Inhalt bestätigen. Auch bei `--no-check-gpg`, `--ignore-release-gpg` oder `--ignore-missing-release` setzt die Abschlussprüfung eine gültige Signatur voraus. Prüfe deshalb vor dem Update den Keyring älterer Profile.
+Standardmäßig benötigt jede Distribution ein gültiges `InRelease` oder ein signiertes `Release` mit `Release.gpg`. Der Manager prüft mit `gpgv` und dem Keyring des Profils. Sind beide Signaturformen vorhanden, müssen beide gültig sein und denselben Inhalt bestätigen.
 
-Die Prüfung läuft unabhängig von der Paketoption `--checksums`. Sie liest die vorhandenen, im Release aufgeführten Indizes unter `dists/` und berücksichtigt die tatsächlichen Abrufe des aktuellen Versuchs. Dazu gehören beispielsweise Pakete und Quellen, Übersetzungen, Contents und DEP-11. Für PDiff-Dateien prüft sie die Download-Prüfsummen im authentifizierten Diff-Index. Andere Architekturen oder Formate werden nicht zusätzlich gespiegelt. Auf großen Mirrors entsteht zusätzlicher Leseaufwand.
+- **GPG-Prüfung deaktivieren** (`--no-check-gpg`) verwendet die Prüfsummen der Datei `Release` ohne Signaturprüfung. Der Manager toleriert für diesen Aufruf auch fehlende Signaturdateien in `debmirror`. Das gespeicherte Profil bleibt unverändert.
+- **Fehlende Release-Signatur tolerieren** (`--ignore-release-gpg`) erlaubt ein unsigniertes `Release`. Eine vorhandene ungültige Signatur bleibt ein Fehler.
+- **Fehlende Release-Datei tolerieren** (`--ignore-missing-release`) erlaubt eine beim Abruf fehlende Release-Datei. Der Manager protokolliert eine Warnung und überspringt die Indexprüfung sowie die Reparatur nur für diese Distribution. Diese Option allein erlaubt kein unsigniertes `Release`. Fehler von `debmirror` bleiben Fehler.
+
+Ohne geprüfte Signatur können die Prüfsummen nur die Übereinstimmung mit der gelieferten Release-Datei bestätigen. Die Herkunft bleibt ungeprüft. Der Manager protokolliert das als Warnung. Auch unsignierte Release-Dateien müssen verwertbare SHA256- oder SHA512-Prüfsummen enthalten.
+
+Die Prüfung läuft unabhängig von der Paketoption `--checksums`. Sie liest die vorhandenen, im Release aufgeführten Indizes unter `dists/` und berücksichtigt die tatsächlichen Abrufe des aktuellen Versuchs. Dazu gehören beispielsweise Pakete und Quellen, Übersetzungen, Contents und DEP-11. Für PDiff-Dateien prüft sie die Download-Prüfsummen im geprüften Diff-Index. Andere Architekturen oder Formate werden nicht zusätzlich gespiegelt. Auf großen Mirrors entsteht zusätzlicher Leseaufwand.
 
 Bei Abweichungen versucht der Manager den Abruf im selben Verzeichnis über `by-hash/SHA512/…` oder `by-hash/SHA256/…`, sofern die Quelle dies nicht ausdrücklich ausschließt. Er prüft die Länge und alle angegebenen starken Prüfsummen vor dem atomaren Austausch jeder einzelnen Datei. Bricht `debmirror` schon während der Übertragung ab, kann der Manager betroffene Indizes im Arbeitsverzeichnis reparieren und den Lauf einmal wiederholen. Die Wiederholungen bei `BADSIG` bleiben davon getrennt.
 

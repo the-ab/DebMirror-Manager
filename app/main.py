@@ -2484,10 +2484,10 @@ DEBMIRROR_EXTRA_OPTION_CATALOG = [
     {"flag": "--di-dist", "key": "di_dist", "label": "Debian-Installer Suites", "takes_value": True, "placeholder": "dists oder bookworm,trixie", "help": "Installer-Abbilder für die angegebenen Suites spiegeln."},
     {"flag": "--di-arch", "key": "di_arch", "label": "Debian-Installer Architekturen", "takes_value": True, "placeholder": "arches oder amd64,arm64", "help": "Installer-Abbilder für die angegebenen Architekturen spiegeln."},
     {"flag": "--checksums", "key": "checksums", "label": "Checksummen prüfen", "takes_value": False, "help": "Lokale Dateien zusätzlich anhand der Prüfsumme kontrollieren."},
-    {"flag": "--ignore-missing-release", "key": "ignore_missing_release", "label": "Fehlende Release-Datei tolerieren", "takes_value": False, "help": "debmirror darf fortfahren. Für die Abschlussprüfung ist eine signierte Release-Datei erforderlich."},
+    {"flag": "--ignore-missing-release", "key": "ignore_missing_release", "label": "Fehlende Release-Datei tolerieren", "takes_value": False, "help": "Fehlt die Release-Datei beim Abruf, warnt der Manager und überspringt die Indexprüfung nur für diese Distribution."},
     {"flag": "--check-gpg", "key": "check_gpg", "label": "GPG-Prüfung erzwingen", "takes_value": False, "help": "Release-Signaturen ausdrücklich prüfen."},
-    {"flag": "--no-check-gpg", "key": "no_check_gpg", "label": "GPG-Prüfung deaktivieren", "takes_value": False, "help": "Deaktiviert nur die Prüfung durch debmirror. Die Abschlussprüfung erfordert weiterhin eine gültige Signatur."},
-    {"flag": "--ignore-release-gpg", "key": "ignore_release_gpg", "label": "Fehlendes Release.gpg tolerieren", "takes_value": False, "help": "Ohne Release.gpg erfordert die Abschlussprüfung ein gültiges InRelease."},
+    {"flag": "--no-check-gpg", "key": "no_check_gpg", "label": "GPG-Prüfung deaktivieren", "takes_value": False, "help": "Deaktiviert die Signaturprüfung. Größen und Prüfsummen aus Release bleiben verbindlich. Die Herkunft ist ungeprüft."},
+    {"flag": "--ignore-release-gpg", "key": "ignore_release_gpg", "label": "Fehlende Release-Signatur tolerieren", "takes_value": False, "help": "Fehlende Signaturen sind erlaubt. Vorhandene Signaturen müssen gültig sein. Größen und Prüfsummen bleiben verbindlich."},
     {"flag": "--ignore", "key": "ignore", "label": "Dateien nie löschen", "takes_value": True, "placeholder": "^/project/trace/", "help": "Perl-RegEx; passende lokale Dateien werden bei der Bereinigung nie entfernt."},
     {"flag": "--exclude-deb-section", "key": "exclude_deb_section", "label": "Debian-Section ausschließen", "takes_value": True, "placeholder": "^(debug|games)$", "help": "Pakete anhand ihres Debian-Section-Feldes ausschließen."},
     {"flag": "--limit-priority", "key": "limit_priority", "label": "Priorität begrenzen", "takes_value": True, "placeholder": "^(required|important|standard)$", "help": "Nur Pakete mit passender Debian-Priorität spiegeln."},
@@ -4925,6 +4925,10 @@ def run_streamed_process_attempt(
         transfers = None
         if row["job_type"] == "mirror" and cmd[0] == "debmirror":
             transfers = MirrorTransferLog(bool(row["dry_run"]))
+            # Even with signature checks off, debmirror counts failed GETs for
+            # both signature files as errors. Keep the saved profile unchanged.
+            if "--no-check-gpg" in cmd and "--ignore-release-gpg" not in cmd:
+                cmd = [*cmd[:-1], "--ignore-release-gpg", cmd[-1]]
             cmd = with_checksum_logging(cmd, metadata=bool(process_env.get('DMM_METADATA_JOURNAL')))
         proc = subprocess.Popen(
             cmd,
@@ -5101,12 +5105,16 @@ def verify_job_metadata(mirror, selection, log, cancel_event, *, staging=False):
 
     check_stop()
     report("Prüfe fehlgeschlagene Metadatenabrufe im Arbeitsverzeichnis." if staging
-           else "Abschlussprüfung der Metadaten gegen signierte Release-Dateien gestartet.")
+           else "Abschlussprüfung der Metadaten gemäß Mirror-Profil gestartet.")
+    options = parse_extra_options(mirror.get("extra_options") or "")
     try:
         count = metadata.check_metadata(
             Path(normalize_target_path(mirror["target_path"])), csv_to_list(mirror["dists"]),
             allowed_keyring_path(mirror.get("keyring") or ""), selection, fetch, report, check_stop,
             staging=staging, mirror_diffs=mirror.get("diff_mode") == "mirror",
+            check_gpg="--no-check-gpg" not in options,
+            allow_unsigned="--ignore-release-gpg" in options,
+            allow_missing_release="--ignore-missing-release" in options,
         )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise metadata.MetadataError("Signatur oder Metadaten konnten nicht sicher geprüft werden.") from exc
@@ -14279,8 +14287,8 @@ BUILTIN_HELP = {
     "en": "# DebMirror Manager\n\nThe detailed README.md documentation was not found. Check the project installation.\n",
 }
 BUILTIN_RELEASE_NOTES = {
-    "de": "# Release Notes\n\n## v1.1.0\n\n- Ersatz-Release-Notes. Normalerweise wird RELEASE_NOTES.de.md aus dem Projektordner gelesen.\n",
-    "en": "# Release Notes\n\n## v1.1.0\n\n- Fallback release notes. RELEASE_NOTES.md is normally loaded from the project directory.\n",
+    "de": "# Release Notes\n\n## v1.1.1\n\n- Ersatz-Release-Notes. Normalerweise wird RELEASE_NOTES.de.md aus dem Projektordner gelesen.\n",
+    "en": "# Release Notes\n\n## v1.1.1\n\n- Fallback release notes. RELEASE_NOTES.md is normally loaded from the project directory.\n",
 }
 
 # ---------------------------------------------------------------------------
