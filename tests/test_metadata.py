@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
-from pathlib import Path
 import shutil
 import subprocess
 from unittest.mock import patch
@@ -156,3 +155,102 @@ def test_retry_repairs_only_fetched_staged_indexes(tmp_path, signing):
     assert (dist / INDEX).read_bytes() == DATA
     assert (dist / "other").read_bytes() == b"unrelated"
     assert not (tmp_path / "dists").exists()
+
+
+def test_cache_only_pdiff_chain(tmp_path, signing):
+    patch_data = b"patch"
+    digest = hashlib.sha256(patch_data).hexdigest()
+    index = f"SHA256-Download:\n {digest} 5 changes.gz\n".encode()
+    name = "main/binary-amd64/Packages.diff"
+    key = signing(tmp_path / "dists/demo", release({name + "/Index": index}))
+    folder = tmp_path / ".temp/dists/demo" / name
+    folder.mkdir(parents=True)
+    (folder / "Index").write_bytes(index)
+    (folder / "changes.gz").write_bytes(b"wrong")
+    result, urls = check(tmp_path, key, need=[name + "/changes.gz"], response=patch_data)
+    assert result == 1 and urls == [f"dists/stable/{name}/by-hash/SHA256/{digest}"]
+    assert (folder / "changes.gz").read_bytes() == patch_data
+    assert not (tmp_path / "dists/demo" / name).exists()
+
+
+def test_no_hash_fallback_on_untrusted_pdiff(tmp_path, signing):
+    name = "main/binary-amd64/Packages.diff"
+    key = signing(tmp_path / "dists/demo", release({name + "/Index": b"trusted"}))
+    folder = tmp_path / ".temp/dists/demo" / name
+    folder.mkdir(parents=True)
+    (folder / "Index").write_bytes(b"not signed")
+    with pytest.raises(meta.MetadataError):
+        check(tmp_path, key, need=[name + "/changes.gz"], response=None)
+
+
+def test_multiple_algorithms_no_unchecked_fallback(tmp_path, signing):
+    dist = tmp_path / "dists/demo"
+    digest = hashlib.sha512(DATA).hexdigest()
+    key = signing(dist, release({INDEX: DATA}) + f"SHA512:\n {digest} {len(DATA)} {INDEX}\n".encode())
+    (dist / INDEX).parent.mkdir(parents=True)
+    (dist / INDEX).write_bytes(b"bad")
+    with patch.object(meta, "matches", wraps=meta.matches) as verify:
+        assert check(tmp_path, key)[1][0].endswith("by-hash/SHA512/" + digest)
+        assert len(verify.call_args.args[1].hashes) == 2
+
+
+def test_disabled_by_hash_and_unknown_index_fail_closed(tmp_path, signing):
+    dist = tmp_path / "dists/demo"
+    key = signing(dist, release({INDEX: DATA}, field="no"))
+    (dist / INDEX).parent.mkdir(parents=True)
+    with patch.object(meta, "replace_from_hash") as fetch:
+        with pytest.raises(meta.MetadataError, match="inkonsistent"):
+            check(tmp_path, key, need=[INDEX])
+        with pytest.raises(meta.MetadataError, match="Keine signierte"):
+            check(tmp_path, key, need=["main/new.gz"])
+        fetch.assert_not_called()
+
+
+def test_cancel_before_rename_keeps_old_index(tmp_path, signing):
+    dist = tmp_path / "dists/demo"
+    key = signing(dist, release({INDEX: DATA}))
+    (dist / INDEX).parent.mkdir(parents=True)
+    (dist / INDEX).write_bytes(b"bad")
+
+    def stop():
+        if list((dist / INDEX).parent.glob(".dmm-index-*")):
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        check(tmp_path, key, stop=stop)
+    assert (dist / INDEX).read_bytes() == b"bad"
+    assert not list((dist / INDEX).parent.glob(".dmm-index-*"))
+
+
+def test_download_requires_all_suites_and_rejects_malformed_journal(tmp_path):
+    with pytest.raises(meta.MetadataError, match="unvollständig"):
+        meta.check_metadata(tmp_path, ["stable"], "", meta.Selection(), None, None, None)
+    log = tmp_path / "journal"
+    log.write_text("suite\tstable\tdemo\nindex\tdists/demo/index\nbad-package\n")
+    state = meta.read_selection(log)
+    assert state.bad_packages == 1 and state.downloads == {"dists/demo/index"}
+    log.write_text("index\tdists/../../unsafe\n")
+    with pytest.raises(meta.MetadataError):
+        meta.read_selection(log)
+
+
+def test_proxy_credentials_are_not_in_command(tmp_path):
+    from app import main as app
+    mirror = dict(method="https", host="example.invalid", root_path=":deb/", remote_user="tester",
+                  extra_options="--proxy=http://proxy.invalid:8080")
+    with patch.object(app, "mirror_remote_password_plain", return_value="placeholder"), \
+            patch.object(app.subprocess, "run") as process, (tmp_path / "output").open("wb") as target:
+        process.return_value.returncode = 0
+        assert app.fetch_metadata_by_hash(mirror, "dists/demo/by-hash/SHA256/" + HASH, target, 8, lambda: None)
+        assert "placeholder" not in repr(process.call_args.args)
+        assert b"placeholder" in process.call_args.kwargs["input"]
+        assert process.call_args.args[0][-1].startswith("https://example.invalid/deb/dists/")
+
+
+def test_error_diagnosis_is_bilingual_and_skips_success():
+    from app import main as app
+    message = "Integritätsprüfung fehlgeschlagen · Beispiel"
+    assert not app.classify_job_error(message, 0)["type"]
+    result = app.classify_job_error(message, 1)
+    assert result["type"] == "checksum"
+    assert all(app.translate_text(result[k], "en") != result[k] for k in ("title", "detail", "action"))

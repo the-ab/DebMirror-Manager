@@ -2484,10 +2484,10 @@ DEBMIRROR_EXTRA_OPTION_CATALOG = [
     {"flag": "--di-dist", "key": "di_dist", "label": "Debian-Installer Suites", "takes_value": True, "placeholder": "dists oder bookworm,trixie", "help": "Installer-Abbilder für die angegebenen Suites spiegeln."},
     {"flag": "--di-arch", "key": "di_arch", "label": "Debian-Installer Architekturen", "takes_value": True, "placeholder": "arches oder amd64,arm64", "help": "Installer-Abbilder für die angegebenen Architekturen spiegeln."},
     {"flag": "--checksums", "key": "checksums", "label": "Checksummen prüfen", "takes_value": False, "help": "Lokale Dateien zusätzlich anhand der Prüfsumme kontrollieren."},
-    {"flag": "--ignore-missing-release", "key": "ignore_missing_release", "label": "Fehlende Release-Datei tolerieren", "takes_value": False, "help": "Nicht abbrechen, wenn eine Release-Datei fehlt."},
+    {"flag": "--ignore-missing-release", "key": "ignore_missing_release", "label": "Fehlende Release-Datei tolerieren", "takes_value": False, "help": "debmirror darf fortfahren. Für die Abschlussprüfung ist eine signierte Release-Datei erforderlich."},
     {"flag": "--check-gpg", "key": "check_gpg", "label": "GPG-Prüfung erzwingen", "takes_value": False, "help": "Release-Signaturen ausdrücklich prüfen."},
-    {"flag": "--no-check-gpg", "key": "no_check_gpg", "label": "GPG-Prüfung deaktivieren", "takes_value": False, "help": "Release-Signaturen nicht prüfen; sicherheitsrelevant."},
-    {"flag": "--ignore-release-gpg", "key": "ignore_release_gpg", "label": "Fehlendes Release.gpg tolerieren", "takes_value": False, "help": "Fehlende Release.gpg-Datei nicht als Fehler behandeln."},
+    {"flag": "--no-check-gpg", "key": "no_check_gpg", "label": "GPG-Prüfung deaktivieren", "takes_value": False, "help": "Deaktiviert nur die Prüfung durch debmirror. Die Abschlussprüfung erfordert weiterhin eine gültige Signatur."},
+    {"flag": "--ignore-release-gpg", "key": "ignore_release_gpg", "label": "Fehlendes Release.gpg tolerieren", "takes_value": False, "help": "Ohne Release.gpg erfordert die Abschlussprüfung ein gültiges InRelease."},
     {"flag": "--ignore", "key": "ignore", "label": "Dateien nie löschen", "takes_value": True, "placeholder": "^/project/trace/", "help": "Perl-RegEx; passende lokale Dateien werden bei der Bereinigung nie entfernt."},
     {"flag": "--exclude-deb-section", "key": "exclude_deb_section", "label": "Debian-Section ausschließen", "takes_value": True, "placeholder": "^(debug|games)$", "help": "Pakete anhand ihres Debian-Section-Feldes ausschließen."},
     {"flag": "--limit-priority", "key": "limit_priority", "label": "Priorität begrenzen", "takes_value": True, "placeholder": "^(required|important|standard)$", "help": "Nur Pakete mit passender Debian-Priorität spiegeln."},
@@ -4988,6 +4988,36 @@ def wait_for_badsig_retry(job_id: int, delay_seconds: int) -> bool:
         time.sleep(min(1.0, remaining))
 
 
+def fetch_proxied_index(mirror, remote, proxy, output, size, timeout):
+    """Use the configured proxy without putting credentials on the command line."""
+    method = mirror["method"]
+    if method == "ftp":
+        root = normalize_root_path(mirror["root_path"]).removeprefix(":").strip("/")
+        path = "/".join(filter(None, (root, remote)))
+        url = urllib.parse.urlunsplit(("ftp", mirror["host"].strip(), "/" + urllib.parse.quote(path), "", ""))
+    else:
+        url = mirror_upstream_url(mirror, remote)
+    if urllib.parse.urlsplit(proxy).scheme.lower() not in ("http", "https"):
+        return False
+
+    def option(key, value):
+        if any(ord(c) < 32 for c in value):
+            raise ValueError("Ungültige Proxy-Einstellung.")
+        return key + ' = "' + value.replace("\\", "\\\\").replace('"', '\\"') + '"\n'
+
+    config = option("proxy", proxy)
+    if mirror.get("remote_user"):
+        config += option("user", mirror["remote_user"] + ":" + mirror_remote_password_plain(mirror))
+    args = ["curl", "-q", "--config", "-", "--silent", "--fail", "--location", "--max-redirs", "5",
+            "--noproxy", "", "--globoff", "--max-time", str(timeout), "--max-filesize", str(size),
+            "--proto", "=http,https" if method == "http" else "=" + method]
+    if "--disable-ssl-verification" in parse_extra_options(mirror.get("extra_options") or ""):
+        args.append("--insecure")
+    proc = subprocess.run([*args, "--", url], input=config.encode(), stdout=output,
+                          stderr=subprocess.DEVNULL, timeout=timeout + 2)
+    return proc.returncode == 0
+
+
 def fetch_metadata_by_hash(mirror, remote, output, size, check_stop):
     """Fetch one content-addressed index. Never log URLs, credentials or response bodies."""
     method = mirror["method"]
@@ -5016,9 +5046,9 @@ def fetch_metadata_by_hash(mirror, remote, output, size, check_stop):
                 return True
 
         validate_non_rsync_host_value(host)
-        if any(opt.startswith("--proxy=") for opt in parse_extra_options(mirror.get("extra_options") or "")):
-            # Do not silently bypass an explicitly requested proxy.
-            return False
+        for option in parse_extra_options(mirror.get("extra_options") or ""):
+            if option.startswith("--proxy="):
+                return fetch_proxied_index(mirror, remote, option.split("=", 1)[1], output, size, timeout)
         if method == "ftp":
             user = mirror.get("remote_user") or ""
             if user:

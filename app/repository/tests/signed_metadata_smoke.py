@@ -76,7 +76,7 @@ def run_test():
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
-        def run(case, expect, *, dry=False, tamper=False):
+        def run(case, expect, *, dry=False, tamper=False, package_error=False):
             target = app.MIRROR_BASE / case
             log = app.APP_LOG_DIR / (case + ".log")
             now = app.now_iso()
@@ -91,6 +91,12 @@ def run_test():
                     "INSERT INTO jobs(mirror_id,mirror_name,job_type,status,dry_run,started_at,log_path) "
                     "VALUES (?,?,'mirror','starting',?,?,?)", (mid, case, dry, now, str(log))
                 ).lastrowid
+            if package_error:
+                with app.db() as con:
+                    con.execute("UPDATE mirrors SET extra_options='--checksums' WHERE id=?", (mid,))
+                (target / pkg).parent.mkdir(parents=True)
+                (target / pkg).write_bytes(b"x" * len(payload))
+                (base / "deb" / pkg).write_bytes(b"z" * len(payload))
             argv = app.build_debmirror_command(app.get_mirror(mid), dry_run=dry)
             path = target / canonical.relative_to(base / "deb")
             native = app.run_streamed_process_attempt
@@ -132,6 +138,9 @@ def run_test():
             assert codes == [0] and len(hits) == 1 and path.read_bytes() == b"x" * len(data)
             assert "Integritätsprüfung fehlgeschlagen" in message and "Mirror-Zeitabgleich gestartet" not in message
             by_hash.write_bytes(data)
+            codes, hits, message, path = run("bad-package", "error", package_error=True)
+            assert codes == [0] and not hits and "Ersatzpaket" in message
+            (base / "deb" / pkg).write_bytes(payload)
             canonical.write_bytes(b"x" * len(data))
             codes, hits, message, path = run("staged", "success")
             assert len(codes) == 2 and codes[0] != 0 and codes[1] == 0 and len(hits) == 1
