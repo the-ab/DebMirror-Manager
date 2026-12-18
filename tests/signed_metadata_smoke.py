@@ -39,7 +39,7 @@ def run_test():
         (base / "deb" / pkg).parent.mkdir(parents=True)
         (base / "deb" / pkg).write_bytes(payload)
         control = ("Package: demo\nVersion: 1.0\nArchitecture: amd64\nDescription: Fixture\n"
-                   f"Filename: {pkg}\nSize: {len(payload)}\nMD5sum: {hashlib.md5(payload).hexdigest()}\n"
+                   f"Filename: {pkg}\nSize: {len(payload)}\n"
                    f"SHA256: {hashlib.sha256(payload).hexdigest()}\n\n")
         (pkgdir / "Packages").write_text(control)
         (pkgdir / "Release").write_text("Archive: stable\nComponent: main\nArchitecture: amd64\n")
@@ -49,11 +49,10 @@ def run_test():
         release = ("Origin: Demo\nLabel: Demo\nSuite: stable\nCodename: stable\n"
                    f"Date: {formatdate(usegmt=True)}\nArchitectures: amd64\nComponents: main\n"
                    "Acquire-By-Hash: yes\nDescription: Test\n")
-        for field, checksum in [("MD5Sum", hashlib.md5), ("SHA256", hashlib.sha256)]:
-            release += field + ":\n"
-            for f in pkgdir.iterdir():
-                body = f.read_bytes()
-                release += f" {checksum(body).hexdigest()} {len(body)} {f.relative_to(dist)}\n"
+        release += "SHA256:\n"
+        for f in pkgdir.iterdir():
+            body = f.read_bytes()
+            release += f" {hashlib.sha256(body).hexdigest()} {len(body)} {f.relative_to(dist)}\n"
         (dist / "Release").write_text(release)
         for flag, name in (("--detach-sign", "Release.gpg"), ("--clearsign", "InRelease")):
             cmd("gpg", "--batch", "--armor", flag, "-o", str(dist / name), str(dist / "Release"))
