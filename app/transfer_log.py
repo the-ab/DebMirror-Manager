@@ -7,9 +7,9 @@ import re
 from pathlib import Path
 
 
-def with_checksum_logging(cmd: list[str]) -> list[str]:
-    """Add the packaged observer only when local checksum checking was requested."""
-    if "--checksums" not in cmd:
+def with_checksum_logging(cmd: list[str], *, metadata: bool = False) -> list[str]:
+    """Record metadata transfers independently of optional local package checks."""
+    if not metadata and "--checksums" not in cmd:
         return cmd
     configs = []
     # An explicit config replaces debmirror's two optional default files.
