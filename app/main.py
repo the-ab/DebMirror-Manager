@@ -3873,7 +3873,7 @@ def sample_profiles() -> List[Dict[str, Any]]:
             "title": "SCPCom Stable RISC-V",
             "description": "Beispiel für scpcom.github.io mit sg200x und licheervnano-kvm für riscv64.",
             "values": {
-                "name": "SCPCom Stable RISC-V", "enabled": 1, "method": "http", "host": "scpcom.github.io", "root_path": ":deb/",
+                "name": "SCPCom Stable RISC-V", "enabled": 1, "method": "http", "host": "scpcom.github.io", "root_path": "deb",
                 "target_path": str(MIRROR_BASE / "scpcom"), "dists": "stable",
                 "sections": "sg200x,licheervnano-kvm", "archs": "riscv64", "source_mode": "nosource",
                 "i18n": 1, "diff_mode": "use", "rsync_extra": "none", "extra_options": "",
@@ -4431,7 +4431,8 @@ def mirror_upstream_base_url(mirror: Dict[str, Any]) -> str:
     host = str(mirror.get("host") or "").strip()
     if not host:
         raise ValueError("Im Mirror-Profil fehlt der Quellhost.")
-    root = normalize_root_path(str(mirror.get("root_path") or "")).strip("/")
+    # debmirror accepts a legacy leading colon. It is not part of the HTTP path.
+    root = normalize_root_path(str(mirror.get("root_path") or "")).removeprefix(":").strip("/")
     if root == ".":
         root = ""
     quoted_root = urllib.parse.quote(root, safe="/-._~") if root else ""
@@ -4531,6 +4532,12 @@ def mirror_time_sync_candidates(target: Path, *, since_epoch: Optional[float] = 
             name for name in dirnames
             if not name.startswith(".") and not (root_path / name).is_symlink()
         ]
+        # Local trace files belong to this mirror, including previous container
+        # hostnames. Prune at the repository root before collecting candidates.
+        if root_path == target / "project" and "trace" in dirnames:
+            dirnames.remove("trace")
+            if not dirnames and not filenames:
+                continue
         directories.append(root_path)
         for filename in filenames:
             if filename.startswith("."):
@@ -4581,7 +4588,7 @@ def synchronize_mirror_timestamps(
     if since_epoch is None:
         directories = all_directories
     else:
-        directory_set = {target}
+        directory_set: set[Path] = set()
         for path in files:
             parent = path.parent
             while parent == target or target in parent.parents:
