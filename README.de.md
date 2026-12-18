@@ -2,13 +2,13 @@
 
 DebMirror Manager ist eine Docker-basierte WebUI für lokale APT-Repository-Spiegel. Der Schwerpunkt liegt auf `debmirror`; zusätzlich können eigene Benutzerskripte wie `lftp`-, `rsync`- oder Hersteller-Sync-Skripte als Jobs ausgeführt, geplant und überwacht werden.
 
-Aktuelle Version: **1.0.10**
+Aktuelle Version: **1.1.0**
 
-Version 1.0.10 korrigiert den HTTP-Zeitabgleich und erklärt erneute Downloads im Jobprotokoll.
+Version 1.1.0 prüft vor dem erfolgreichen Abschluss eines Mirror-Jobs die Metadaten gegen die signierten Release-Dateien.
 
-- Der Zeitabgleich verwendet für `:deb/` und `deb` dieselben HTTP- und HTTPS-Adressen. Bereits gespeicherte Profile funktionieren ohne Änderung.
-- Der automatische und der manuelle Zeitabgleich lassen `project/trace/` aus. Die lokalen Trace-Dateien bleiben erhalten.
-- Bei aktivierter Option `--checksums` zeigt das Log für vorhandene Paketdateien an, ob Prüfsumme oder Größe abweichen. Es unterscheidet vorgemerkte Downloads, gemeldete Übertragungen und weitere Versuche. Bei einem erneuten Download über HTTP oder HTTPS meldet die Nachprüfung separat, ob die Ersatzdatei zum Paketindex passt. Fehlgeschlagene Jobs mit Prüfsummenfehlern erhalten eine eigene Diagnose.
+- Der Manager prüft die Größe und die SHA256- und SHA512-Prüfsummen der gespiegelten Indizes, soweit im signierten Release vorhanden. Die Prüfung umfasst auch wiederverwendete Dateien.
+- Fehlende oder abweichende Downloads lädt er über `by-hash` nach. Die Ersatzdatei wird vor dem Austausch geprüft.
+- Ungültige Signaturen, ungelöste Abweichungen und fehlgeschlagene Paketnachprüfungen setzen den Job auf `error`. Das gilt auch bei Exit-Code 0 von `debmirror`.
 
 ## Projektstatus, Unabhängigkeit und Lizenz
 
@@ -53,7 +53,7 @@ DebMirror Manager kann entweder lokal aus dem Release-ZIP gebaut oder direkt als
 ### Variante A: Lokaler Build aus dem Release-ZIP
 
 ```bash
-unzip debmirror-manager-v1.0.10.zip
+unzip debmirror-manager-v1.1.0.zip
 cd debmirror-manager
 chmod +x install.sh update.sh set-admin-password.sh
 ./install.sh
@@ -69,10 +69,10 @@ Das veröffentlichte Image steht unter folgenden Namen bereit:
 
 ```text
 ghcr.io/the-ab/debmirror-manager:latest
-ghcr.io/the-ab/debmirror-manager:v1.0.10
+ghcr.io/the-ab/debmirror-manager:v1.1.0
 ```
 
-`latest` folgt dem jeweils zuletzt veröffentlichten Image. Für kontrollierte Installationen und reproduzierbare Updates sollte ein konkreter Versions-Tag wie `v1.0.10` verwendet werden.
+`latest` folgt dem jeweils zuletzt veröffentlichten Image. Für kontrollierte Installationen und reproduzierbare Updates sollte ein konkreter Versions-Tag wie `v1.1.0` verwendet werden.
 
 Der Ordner `docker-compose/` enthält zwei eigenständige Varianten sowie eine vollständige Beschreibung aller ENV-Variablen:
 
@@ -136,7 +136,7 @@ WSGI_LOG_LEVEL=info
 
 Live-Logs verwenden Server-Sent Events. Heartbeats halten auch ausgabearme, lange Jobs offen; ein normales Verlassen oder Neuladen der Jobseite wird nicht als Anwendungsfehler protokolliert.
 
-Das lokal gebaute WebUI-Image besitzt fest den eindeutigen Namen `debmirror-manager:latest`. Die veröffentlichte Image-Variante verwendet dagegen `ghcr.io/the-ab/debmirror-manager:latest` beziehungsweise einen Versions-Tag wie `ghcr.io/the-ab/debmirror-manager:v1.0.10`. Die frühere automatisch erzeugte Doppelbezeichnung `debmirror-manager-debmirror-manager:latest` wird vom Wartungsskript bei späteren Rebuilds oder Updates entfernt, sofern sie nicht mehr von einem alten Container verwendet wird. Beim erstmaligen Wechsel von einem älteren Updater kann das ungenutzte Alt-Image noch vorhanden bleiben; es kann dann einmalig mit `docker image rm debmirror-manager-debmirror-manager:latest` entfernt werden.
+Das lokal gebaute WebUI-Image besitzt fest den eindeutigen Namen `debmirror-manager:latest`. Die veröffentlichte Image-Variante verwendet dagegen `ghcr.io/the-ab/debmirror-manager:latest` beziehungsweise einen Versions-Tag wie `ghcr.io/the-ab/debmirror-manager:v1.1.0`. Die frühere automatisch erzeugte Doppelbezeichnung `debmirror-manager-debmirror-manager:latest` wird vom Wartungsskript bei späteren Rebuilds oder Updates entfernt, sofern sie nicht mehr von einem alten Container verwendet wird. Beim erstmaligen Wechsel von einem älteren Updater kann das ungenutzte Alt-Image noch vorhanden bleiben; es kann dann einmalig mit `docker image rm debmirror-manager-debmirror-manager:latest` entfernt werden.
 
 ## Update
 
@@ -153,11 +153,11 @@ cp /pfad/zur/debmirror-manager-vNEU.zip.sha256 updates/
 
 `update.sh` prüft ZIP-Version und SHA-256, erstellt Sicherungen, ersetzt die Projektdateien und baut/startet die lokalen Container neu. Ab v1.0.3 werden im eigenständigen `docker-compose/`-Ordner sowohl eine vorhandene `.env` als auch `.env.no-nginx` gesichert und unverändert wiederhergestellt. Die Vorlagen, Compose-Dateien und lokalen README-Dateien werden dagegen auf den neuen Release-Stand aktualisiert.
 
-**ZIP-Update von v1.0.9 auf v1.0.10:** ZIP und SHA-Datei nach `updates/` kopieren, die Prüfsumme prüfen und den vorhandenen Updater ausführen. Vorhandene Daten und alle drei ENV-Dateien bleiben erhalten.
+**ZIP-Update von v1.0.10 auf v1.1.0:** ZIP und SHA-Datei nach `updates/` kopieren, die Prüfsumme prüfen und den vorhandenen Updater ausführen. Vorhandene Daten und alle drei ENV-Dateien bleiben erhalten.
 
 ```sh
-(cd updates && sha256sum -c debmirror-manager-v1.0.10.zip.sha256)
-bash ./update.sh --file updates/debmirror-manager-v1.0.10.zip
+(cd updates && sha256sum -c debmirror-manager-v1.1.0.zip.sha256)
+bash ./update.sh --file updates/debmirror-manager-v1.1.0.zip
 ```
 
 **Einmaliger ZIP-Übergang von v1.0.3 auf v1.0.4:** Der alte Updater kennt die neuen deutschen Richtliniendateien und `docs/` noch nicht. ZIP und SHA-Datei zunächst nach `updates/` kopieren, die Prüfsumme prüfen und dann den neuen Updater aus dem geprüften Paket verwenden. Die drei vorhandenen ENV-Dateien bleiben erhalten.
@@ -203,7 +203,7 @@ docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml pull
 docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml up -d
 ```
 
-Bei einem festen Tag wird zuerst `DMM_IMAGE_TAG=v1.0.10` beziehungsweise die gewünschte neuere Version in der verwendeten ENV-Datei eingetragen. Persistente Daten unter `DATA_PATH` und Mirror-Inhalte unter `MIRROR_PATH` bleiben beim Containerupdate erhalten.
+Bei einem festen Tag wird zuerst `DMM_IMAGE_TAG=v1.1.0` beziehungsweise die gewünschte neuere Version in der verwendeten ENV-Datei eingetragen. Persistente Daten unter `DATA_PATH` und Mirror-Inhalte unter `MIRROR_PATH` bleiben beim Containerupdate erhalten.
 
 ## Sprache und Darstellung
 
@@ -345,15 +345,25 @@ Verzeichnisse werden ebenfalls berücksichtigt. Liefert die Verzeichnis-URL mit 
 
 Unter **Profile → Aktionen → Mirror-Zeitabgleich** sowie in der Profil-Detailansicht kann ein vollständiger einmaliger Abgleich für bereits vorhandene Dateien und Verzeichnisse gestartet werden. Der Abgleich läuft als eigener Job über die globale Warteschlange, besitzt ein Live-Log und kann gestoppt werden. Er ist nur für HTTP- und HTTPS-Profile verfügbar. Bei großen Mirrors kann der vollständige Abgleich viele HTTP-Anfragen auslösen; die Parallelität und das Anfrage-Timeout lassen sich über `MIRROR_TIME_SYNC_WORKERS` und `MIRROR_TIME_SYNC_TIMEOUT_SECONDS` begrenzen.
 
+### Abschlussprüfung der Metadaten
+
+Jeder echte Mirror-Lauf benötigt für jede gewählte Distribution ein gültiges `InRelease` oder ein signiertes `Release` mit `Release.gpg`. Der Manager prüft mit `gpgv` und dem für das Profil verwendeten Keyring. Sind beide Signaturformen vorhanden, müssen beide gültig sein und denselben Inhalt bestätigen. Auch bei `--no-check-gpg`, `--ignore-release-gpg` oder `--ignore-missing-release` setzt die Abschlussprüfung eine gültige Signatur voraus. Prüfe deshalb vor dem Update den Keyring älterer Profile.
+
+Die Prüfung läuft unabhängig von der Paketoption `--checksums`. Sie liest die vorhandenen, im Release aufgeführten Indizes unter `dists/` und berücksichtigt die tatsächlichen Abrufe des aktuellen Versuchs. Dazu gehören beispielsweise Pakete und Quellen, Übersetzungen, Contents und DEP-11. Für PDiff-Dateien prüft sie die Download-Prüfsummen im authentifizierten Diff-Index. Andere Architekturen oder Formate werden nicht zusätzlich gespiegelt. Auf großen Mirrors entsteht zusätzlicher Leseaufwand.
+
+Bei Abweichungen versucht der Manager den Abruf im selben Verzeichnis über `by-hash/SHA512/…` oder `by-hash/SHA256/…`, sofern die Quelle dies nicht ausdrücklich ausschließt. Er prüft die Länge und alle angegebenen starken Prüfsummen vor dem atomaren Austausch jeder einzelnen Datei. Bricht `debmirror` schon während der Übertragung ab, kann der Manager betroffene Indizes im Arbeitsverzeichnis reparieren und den Lauf einmal wiederholen. Die Wiederholungen bei `BADSIG` bleiben davon getrennt.
+
+Bei einem Fehler zeigt das Jobprotokoll den Grund. Der automatische Zeitabgleich entfällt. Ein Fehler macht bereits vorgenommene Änderungen am gesamten Mirror nicht rückgängig. Dry-Runs, Benutzerskripte und reine Zeitabgleiche lösen keine neue Metadatenprüfung oder Reparatur aus.
+
 ### Prüfsummen und erneute Downloads
 
 Aktiviere im Profil **Checksummen prüfen** (`--checksums`), um auch gleich große lokale Pakete in die Inhaltsprüfung einzubeziehen. Auf großen Mirrors kann das zusätzliche Lesevorgänge verursachen. Die Option bleibt unverändert. Der Manager protokolliert das Prüfergebnis von `debmirror` für vorhandene Dateien unter `pool/`. Der Status-Cache von `debmirror` kann die Prüfung bereits bekannter Dateien überspringen.
 
 - **Lokale Prüfsumme abweichend** oder **Lokale Dateigröße abweichend** nennt den betroffenen Pfad und den Grund für die erneute Auswahl. Ein Dry-Run meldet nur den Bedarf.
 - Mit Fortschrittsanzeige oder ausführlicher Ausgabe kann der Manager `Getting` und `ok` für denselben Pfad zuordnen. `Retrying` kennzeichnet einen weiteren Übertragungsversuch. Die Zusammenfassung zählt die erkannten Meldungen pro Versuch des Jobs. Sie berücksichtigt bis zu 1024 gleichzeitig vorgemerkte Pfade und weist auf eine erreichte Grenze hin.
-- **Nachprüfung bestanden** bestätigt Größe und Prüfsumme der Ersatzdatei. Bei HTTP und HTTPS prüft der Manager bis zu 1024 wegen lokaler Abweichungen vorgemerkte Ersatzdateien mit der Prüfroutine von `debmirror` gegen den Paketindex. Nur diese Dateien werden nach dem Download erneut gelesen. Bei einer Abweichung oder einem Lesefehler steht eine Warnung im Protokoll. Der Exit-Code von `debmirror` bleibt unverändert.
+- **Nachprüfung bestanden** bestätigt Größe und Prüfsumme der Ersatzdatei. Bei HTTP und HTTPS prüft der Manager bis zu 1024 wegen lokaler Abweichungen vorgemerkte Ersatzdateien mit der Prüfroutine von `debmirror` gegen den Paketindex. Nur diese Dateien werden nach dem Download erneut gelesen. Bei einer Abweichung oder einem Lesefehler bleibt der Job fehlerhaft, auch wenn `debmirror` die Übertragung als abgeschlossen gemeldet hat.
 - Eine abgeschlossene Übertragung allein bestätigt keinen erneuten Prüfsummenvergleich. Bei stiller Ausgabe und Sammelübertragungen mit rsync kann die Bestätigung im Log fehlen. `Cleanup mirror` betrifft die Bereinigung überflüssiger Dateien.
-- Die Protokollierung startet keine zusätzlichen Downloads. Die Prüfung von GPG-Signaturen und die Behandlung von `BADSIG` bleiben unverändert.
+- `by-hash` dient der Reparatur von Metadaten. Für `pool/` gelten weiterhin die Downloadregeln von `debmirror`.
 
 ## Profilgenerator
 

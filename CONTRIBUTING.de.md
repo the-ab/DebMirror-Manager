@@ -22,7 +22,7 @@ Keine `*.en.md`-Dateien anlegen. Wird eine Informationsdatei ergänzt oder geän
 
 ## Lokale Prüfungen
 
-Mit `python scripts/check_release.py` prüfst du den letzten Commit in einem temporären Verzeichnis. Der Aufruf meldet Commit und SHA-256 des Test-ZIPs und führt Repository-Prüfung, Syntaxprüfungen und Tests aus. Mit `--compose` prüfst du alle Compose-Varianten. Mit `--upgrade-from v1.0.9` testest du zusätzlich das Datei-Update von einem vertrauenswürdigen früheren Git-Stand. Beide Optionen benötigen Docker Compose. Die Prüfung veröffentlicht nichts und startet keine Container.
+Mit `python scripts/check_release.py` prüfst du den letzten Commit in einem temporären Verzeichnis. Der Aufruf meldet Commit und SHA-256 des Test-ZIPs und führt Repository-Prüfung, Syntaxprüfungen und Tests aus. Mit `--compose` prüfst du alle Compose-Varianten. Mit `--upgrade-from v1.0.10` testest du zusätzlich das Datei-Update von einem vertrauenswürdigen früheren Git-Stand. Beide Optionen benötigen Docker Compose. Die Prüfung veröffentlicht nichts und startet keine Container.
 
 Python 3.13 verwenden und die gesperrten Produktionsabhängigkeiten sowie Entwicklungswerkzeuge installieren:
 
@@ -49,6 +49,7 @@ Auch ein Docker-Build sollte erfolgreich sein:
 
 ```bash
 docker build --pull=false -t debmirror-manager:test .
+docker run --rm --network none -i debmirror-manager:test python -B - < tests/signed_metadata_smoke.py
 docker compose config --quiet
 docker compose --env-file docker-compose/.env.example -f docker-compose/compose.yaml config --quiet
 docker compose --env-file docker-compose/.env.no-nginx.example -f docker-compose/compose.no-nginx.yaml config --quiet

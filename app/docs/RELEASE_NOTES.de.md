@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.1.0 (2026-12-18)
+
+- Der Manager prüft die Größe und die SHA256- und SHA512-Prüfsummen der gespiegelten Indizes, soweit im signierten Release vorhanden. Die Prüfung umfasst auch wiederverwendete Dateien.
+- Fehlende oder abweichende Downloads lädt er über `by-hash` nach. Die Ersatzdatei wird vor dem Austausch geprüft.
+- Ungültige Signaturen, ungelöste Abweichungen und fehlgeschlagene Paketnachprüfungen setzen den Job auf `error`. Das gilt auch bei Exit-Code 0 von `debmirror`.
+
 ## v1.0.10 (2026-12-18)
 
 - Der Zeitabgleich verwendet für `:deb/` und `deb` dieselben HTTP- und HTTPS-Adressen. Bereits gespeicherte Profile funktionieren ohne Änderung.

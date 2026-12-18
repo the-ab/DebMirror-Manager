@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.1.0 (2026-12-18)
+
+- The manager verifies the size and all available SHA256 and SHA512 hashes of mirrored indexes, including files reused from earlier runs.
+- Missing or inconsistent downloads are fetched through `by-hash`. Replacement files must pass verification before installation.
+- Invalid signatures, unresolved inconsistencies and failed package rechecks mark the job as `error`, even when `debmirror` exits with code 0.
+
 ## v1.0.10 (2026-12-18)
 
 - Timestamp sync uses the same HTTP and HTTPS URLs for `:deb/` and `deb`. Existing profiles need no changes.
