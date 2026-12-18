@@ -136,3 +136,47 @@ def test_stream_observes_mirror_only_and_keeps_raw_retry_input(tmp_path, monkeyp
     else:
         assert log.getvalue() == original
         assert start.call_args.args[0] == ["debmirror", "--checksums", "/mirror/demo"]
+
+
+def test_recheck_distinguishes_transfer_from_integrity_even_when_quiet():
+    tracker = MirrorTransferLog(False)
+    for reason in ("verified", "invalid", "unverified"):
+        tracker.observe(f"[DMM-local] checksum {PACKAGE}")
+        note = tracker.observe(f"[DMM-local] {reason} {PACKAGE}")
+        assert ("WARNUNG" in note) == (reason != "verified")
+        assert "Nachprüfung" in note and PACKAGE in note
+    assert tracker.completed == 0 and not tracker.pending
+    assert "bestanden 1, fehlgeschlagen 1, nicht möglich 1" in tracker.summary()
+    dry = MirrorTransferLog(True)
+    assert not dry.observe(f"[DMM-local] verified {PACKAGE}")
+    assert not dry.summary()
+
+
+@pytest.mark.skipif(not shutil.which("perl"), reason="Perl is only required by debmirror")
+def test_only_successfully_replaced_packages_are_checked_again(tmp_path):
+    package = tmp_path / PACKAGE
+    package.parent.mkdir(parents=True)
+    package.write_bytes(b"abc")
+    conf = Path(app.__file__).with_name("debmirror-log.conf")
+    result = subprocess.run(["perl", "-e", """
+        our $verify_checksums = 1;
+        our $do_dry_run = 0;
+        our ($ok, $matches, $calls);
+        sub check_file { ++$calls; die "unreadable" if $matches < 0; return $matches; }
+        sub http_get { return $ok; }
+        require $ARGV[0];
+        $ok = 1;
+        http_get($ARGV[1]);  # new package
+        for my $mode (qw(good corrupt error failed dry)) {
+            $do_dry_run = ($mode eq "dry");
+            $ok = ($mode ne "failed");
+            $matches = 0;
+            check_file(filename => $ARGV[1], size => 3);
+            $matches = $mode eq "error" ? -1 : ($mode eq "good");
+            die unless http_get($ARGV[1]) == $ok;
+        }
+        die unless $calls == 8;
+    """, str(conf), PACKAGE], cwd=tmp_path, check=True, text=True, capture_output=True)
+    assert [line.split()[1] for line in result.stdout.splitlines()] == [
+        "checksum", "verified", "checksum", "invalid", "checksum", "unverified", "checksum", "checksum"
+    ]

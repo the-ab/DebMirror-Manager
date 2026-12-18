@@ -4,7 +4,7 @@
 
 - Timestamp sync uses the same HTTP and HTTPS URLs for `:deb/` and `deb`. Existing profiles need no changes.
 - Both automatic and manual timestamp sync skip `project/trace/`. Local trace files stay in place.
-- With `--checksums` enabled, logs distinguish local checksum mismatches from size mismatches for existing package files. They show planned downloads, reported transfers and retries separately. Failed jobs with checksum errors get a dedicated diagnosis.
+- With `--checksums` enabled, logs distinguish local checksum mismatches from size mismatches for existing package files. They show planned downloads, reported transfers and retries separately. A separate check reports whether the replacement downloaded over HTTP or HTTPS matches the package index. Failed jobs with checksum errors get a dedicated diagnosis.
 
 ## v1.0.9 (2026-12-12)
 

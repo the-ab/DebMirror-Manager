@@ -8,7 +8,7 @@ Version 1.0.10 corrects HTTP timestamp synchronization and explains repeat downl
 
 - Timestamp sync uses the same HTTP and HTTPS URLs for `:deb/` and `deb`. Existing profiles need no changes.
 - Both automatic and manual timestamp sync skip `project/trace/`. Local trace files stay in place.
-- With `--checksums` enabled, logs distinguish local checksum mismatches from size mismatches for existing package files. They show planned downloads, reported transfers and retries separately. Failed jobs with checksum errors get a dedicated diagnosis.
+- With `--checksums` enabled, logs distinguish local checksum mismatches from size mismatches for existing package files. They show planned downloads, reported transfers and retries separately. A separate check reports whether the replacement downloaded over HTTP or HTTPS matches the package index. Failed jobs with checksum errors get a dedicated diagnosis.
 
 ## Project status, affiliation, and licensing
 
@@ -336,11 +336,12 @@ A full one-time pass for existing content is available under **Profiles → Acti
 
 ### Checksums and repeat downloads
 
-Enable **Verify checksums** (`--checksums`) in the profile to check the contents of local packages even when their size matches. This can add disk reads on large mirrors. Existing settings are preserved. The manager reports the result of the check performed by `debmirror` on existing files under `pool/` without reading them again. The debmirror state cache can skip checks for known files.
+Enable **Verify checksums** (`--checksums`) in the profile to check the contents of local packages even when their size matches. This can add disk reads on large mirrors. Existing settings are preserved. The manager reports the result of the check performed by `debmirror` on existing files under `pool/`. The debmirror state cache can skip checks for known files.
 
 - A local checksum or size mismatch identifies the path and the reason for selecting it again. A dry run only reports the need for another download.
 - Enable progress or verbose output to correlate `Getting` and `ok` for the same path. `Retrying` indicates another transfer attempt. Each job attempt has a summary of the observed events. The manager tracks up to 1024 pending paths at once and reports when it reaches the limit.
-- A completed transfer does not confirm a new checksum comparison. Quiet output and rsync batches can omit individual transfer confirmations. `Cleanup mirror` removes obsolete files.
+- For HTTP and HTTPS the manager rechecks up to 1024 pending replacements selected because of a local mismatch. Only these files are read again after download. The native `debmirror` check compares the replacement size and checksum with the package index. Mismatches and read errors produce a warning in the log. The `debmirror` exit code stays unchanged.
+- Transfer completion alone does not confirm a new checksum comparison. Quiet output and rsync batches can omit individual transfer confirmations. `Cleanup mirror` removes obsolete files.
 - Logging does not trigger extra downloads. GPG signature checks and `BADSIG` handling are unchanged.
 
 ## Profile generator

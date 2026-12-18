@@ -24,7 +24,7 @@ def with_checksum_logging(cmd: list[str]) -> list[str]:
 
 # Do not replay URLs, query strings, config paths or arbitrary error text.
 _PATH = r"(?:pool|dists)/[a-zA-Z0-9_./+~%:@=-]{1,1000}"
-_LOCAL = re.compile(rf"^\[DMM-local\] (checksum|size) ({_PATH})$")
+_LOCAL = re.compile(rf"^\[DMM-local\] (checksum|size|verified|invalid|unverified) ({_PATH})$")
 _TRANSFER = re.compile(rf"(?:^|\]\s+)(Getting|Retrying):\s+({_PATH}?)(?:\.\.\.|\s|$)")
 _FAILURE_PATH = re.compile(rf"(?:^|\s)({_PATH}) failed checksum verification", re.I)
 CHECKSUM_FAILURE = re.compile(
@@ -40,6 +40,7 @@ class MirrorTransferLog:
         self.dry_run = dry_run
         self.local_checksums = self.sizes = self.failures = 0
         self.started = self.completed = self.retries = 0
+        self.verified = self.invalid = self.unverified = 0
         self.pending: set[str] = set()
         self.limited = False
         self.active = ""
@@ -54,6 +55,19 @@ class MirrorTransferLog:
         local = _LOCAL.match(line)
         if local:
             reason, path = local.groups()
+            if reason in {"verified", "invalid", "unverified"}:
+                if self.dry_run:
+                    return ""
+                self.pending.discard(path)
+                self.active = ""
+                if reason == "verified":
+                    self.verified += 1
+                    return f"Nachprüfung bestanden · Größe und Prüfsumme stimmen · {path}"
+                if reason == "invalid":
+                    self.invalid += 1
+                    return f"WARNUNG · Nachprüfung fehlgeschlagen · Größe oder Prüfsumme weicht weiterhin ab · {path}"
+                self.unverified += 1
+                return f"WARNUNG · Nachprüfung nach dem Download nicht möglich · {path}"
             if reason == "checksum":
                 self.local_checksums += 1
                 label = "Lokale Prüfsumme abweichend"
@@ -100,7 +114,8 @@ class MirrorTransferLog:
         return message
 
     def summary(self) -> str:
-        if not (self.local_checksums or self.sizes or self.failures or self.retries):
+        rechecked = self.verified + self.invalid + self.unverified
+        if not (self.local_checksums or self.sizes or self.failures or self.retries or rechecked):
             return ""
         text = (f"Lokale Abweichungen · Prüfsumme {self.local_checksums}, Größe {self.sizes}. "
                 f"Prüffehler-Meldungen von debmirror {self.failures}.")
@@ -108,6 +123,11 @@ class MirrorTransferLog:
             return text + " Dry-Run, keine Paketübertragung."
         text += (f" Im Log erkannte erneute Downloads · gestartet {self.started}, "
                  f"Übertragung abgeschlossen {self.completed}. Weitere Übertragungsversuche {self.retries}.")
+        if rechecked:
+            if self.invalid or self.unverified:
+                text += " WARNUNG."
+            text += (f" Nachprüfung · bestanden {self.verified}, fehlgeschlagen {self.invalid}, "
+                     f"nicht möglich {self.unverified}.")
         if self.limited:
             text += " Zuordnung auf 1024 gleichzeitig vorgemerkte Pfade begrenzt."
         return text

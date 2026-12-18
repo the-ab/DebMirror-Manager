@@ -8,7 +8,7 @@ Version 1.0.10 korrigiert den HTTP-Zeitabgleich und erklärt erneute Downloads i
 
 - Der Zeitabgleich verwendet für `:deb/` und `deb` dieselben HTTP- und HTTPS-Adressen. Bereits gespeicherte Profile funktionieren ohne Änderung.
 - Der automatische und der manuelle Zeitabgleich lassen `project/trace/` aus. Die lokalen Trace-Dateien bleiben erhalten.
-- Bei aktivierter Option `--checksums` zeigt das Log für vorhandene Paketdateien an, ob Prüfsumme oder Größe abweichen. Es unterscheidet vorgemerkte Downloads, gemeldete Übertragungen und weitere Versuche. Fehlgeschlagene Jobs mit Prüfsummenfehlern erhalten eine eigene Diagnose.
+- Bei aktivierter Option `--checksums` zeigt das Log für vorhandene Paketdateien an, ob Prüfsumme oder Größe abweichen. Es unterscheidet vorgemerkte Downloads, gemeldete Übertragungen und weitere Versuche. Bei einem erneuten Download über HTTP oder HTTPS meldet die Nachprüfung separat, ob die Ersatzdatei zum Paketindex passt. Fehlgeschlagene Jobs mit Prüfsummenfehlern erhalten eine eigene Diagnose.
 
 ## Projektstatus, Unabhängigkeit und Lizenz
 
@@ -347,11 +347,12 @@ Unter **Profile → Aktionen → Mirror-Zeitabgleich** sowie in der Profil-Detai
 
 ### Prüfsummen und erneute Downloads
 
-Aktiviere im Profil **Checksummen prüfen** (`--checksums`), um auch gleich große lokale Pakete in die Inhaltsprüfung einzubeziehen. Auf großen Mirrors kann das zusätzliche Lesevorgänge verursachen. Die Option bleibt unverändert. Der Manager protokolliert das Prüfergebnis von `debmirror` für vorhandene Dateien unter `pool/`, ohne sie nochmals zu lesen. Der Status-Cache von `debmirror` kann die Prüfung bereits bekannter Dateien überspringen.
+Aktiviere im Profil **Checksummen prüfen** (`--checksums`), um auch gleich große lokale Pakete in die Inhaltsprüfung einzubeziehen. Auf großen Mirrors kann das zusätzliche Lesevorgänge verursachen. Die Option bleibt unverändert. Der Manager protokolliert das Prüfergebnis von `debmirror` für vorhandene Dateien unter `pool/`. Der Status-Cache von `debmirror` kann die Prüfung bereits bekannter Dateien überspringen.
 
 - **Lokale Prüfsumme abweichend** oder **Lokale Dateigröße abweichend** nennt den betroffenen Pfad und den Grund für die erneute Auswahl. Ein Dry-Run meldet nur den Bedarf.
 - Mit Fortschrittsanzeige oder ausführlicher Ausgabe kann der Manager `Getting` und `ok` für denselben Pfad zuordnen. `Retrying` kennzeichnet einen weiteren Übertragungsversuch. Die Zusammenfassung zählt die erkannten Meldungen pro Versuch des Jobs. Sie berücksichtigt bis zu 1024 gleichzeitig vorgemerkte Pfade und weist auf eine erreichte Grenze hin.
-- Eine abgeschlossene Übertragung bestätigt keinen erneuten Prüfsummenvergleich. Bei stiller Ausgabe und Sammelübertragungen mit rsync kann die Bestätigung im Log fehlen. `Cleanup mirror` betrifft die Bereinigung überflüssiger Dateien.
+- **Nachprüfung bestanden** bestätigt Größe und Prüfsumme der Ersatzdatei. Bei HTTP und HTTPS prüft der Manager bis zu 1024 wegen lokaler Abweichungen vorgemerkte Ersatzdateien mit der Prüfroutine von `debmirror` gegen den Paketindex. Nur diese Dateien werden nach dem Download erneut gelesen. Bei einer Abweichung oder einem Lesefehler steht eine Warnung im Protokoll. Der Exit-Code von `debmirror` bleibt unverändert.
+- Eine abgeschlossene Übertragung allein bestätigt keinen erneuten Prüfsummenvergleich. Bei stiller Ausgabe und Sammelübertragungen mit rsync kann die Bestätigung im Log fehlen. `Cleanup mirror` betrifft die Bereinigung überflüssiger Dateien.
 - Die Protokollierung startet keine zusätzlichen Downloads. Die Prüfung von GPG-Signaturen und die Behandlung von `BADSIG` bleiben unverändert.
 
 ## Profilgenerator
