@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.0.10 (2026-12-18)
+
+- Der Zeitabgleich verwendet für `:deb/` und `deb` dieselben HTTP- und HTTPS-Adressen. Bereits gespeicherte Profile funktionieren ohne Änderung.
+- Der automatische und der manuelle Zeitabgleich lassen `project/trace/` aus. Die lokalen Trace-Dateien bleiben erhalten.
+- Bei aktivierter Option `--checksums` zeigt das Log für vorhandene Paketdateien an, ob Prüfsumme oder Größe abweichen. Es unterscheidet vorgemerkte Downloads, gemeldete Übertragungen und weitere Versuche. Bei einem erneuten Download über HTTP oder HTTPS meldet die Nachprüfung separat, ob die Ersatzdatei zum Paketindex passt. Fehlgeschlagene Jobs mit Prüfsummenfehlern erhalten eine eigene Diagnose.
+
 ## v1.0.9 (2026-12-12)
 
 - Zeitpläne merken sich bereits eingereihte Ziele. Ein gestoppter Job startet nicht nachträglich. Die Speichersperre lässt zulässige Jobs weiter passieren.

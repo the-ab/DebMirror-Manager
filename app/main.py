@@ -75,6 +75,7 @@ except Exception:  # pragma: no cover - dependency should be installed in contai
     Scrypt = None
 
 from app import APP_NAME, APP_RELEASE_DATE, APP_VERSION
+from app.transfer_log import CHECKSUM_FAILURE, MirrorTransferLog, with_checksum_logging
 from app.i18n import SUPPORTED_APPEARANCES, SUPPORTED_LANGUAGES, normalize_appearance, normalize_language, translate_html, translate_text
 
 # Alle neu erzeugten Verwaltungs-, Schlüssel-, Log- und Backup-Dateien sind
@@ -3873,7 +3874,7 @@ def sample_profiles() -> List[Dict[str, Any]]:
             "title": "SCPCom Stable RISC-V",
             "description": "Beispiel für scpcom.github.io mit sg200x und licheervnano-kvm für riscv64.",
             "values": {
-                "name": "SCPCom Stable RISC-V", "enabled": 1, "method": "http", "host": "scpcom.github.io", "root_path": ":deb/",
+                "name": "SCPCom Stable RISC-V", "enabled": 1, "method": "http", "host": "scpcom.github.io", "root_path": "deb",
                 "target_path": str(MIRROR_BASE / "scpcom"), "dists": "stable",
                 "sections": "sg200x,licheervnano-kvm", "archs": "riscv64", "source_mode": "nosource",
                 "i18n": 1, "diff_mode": "use", "rsync_extra": "none", "extra_options": "",
@@ -4431,7 +4432,8 @@ def mirror_upstream_base_url(mirror: Dict[str, Any]) -> str:
     host = str(mirror.get("host") or "").strip()
     if not host:
         raise ValueError("Im Mirror-Profil fehlt der Quellhost.")
-    root = normalize_root_path(str(mirror.get("root_path") or "")).strip("/")
+    # debmirror accepts a legacy leading colon. It is not part of the HTTP path.
+    root = normalize_root_path(str(mirror.get("root_path") or "")).removeprefix(":").strip("/")
     if root == ".":
         root = ""
     quoted_root = urllib.parse.quote(root, safe="/-._~") if root else ""
@@ -4531,6 +4533,12 @@ def mirror_time_sync_candidates(target: Path, *, since_epoch: Optional[float] = 
             name for name in dirnames
             if not name.startswith(".") and not (root_path / name).is_symlink()
         ]
+        # Local trace files belong to this mirror, including previous container
+        # hostnames. Prune at the repository root before collecting candidates.
+        if root_path == target / "project" and "trace" in dirnames:
+            dirnames.remove("trace")
+            if not dirnames and not filenames:
+                continue
         directories.append(root_path)
         for filename in filenames:
             if filename.startswith("."):
@@ -4581,7 +4589,7 @@ def synchronize_mirror_timestamps(
     if since_epoch is None:
         directories = all_directories
     else:
-        directory_set = {target}
+        directory_set: set[Path] = set()
         for path in files:
             parent = path.parent
             while parent == target or target in parent.parents:
@@ -4910,9 +4918,13 @@ def run_streamed_process_attempt(
     """Run one external job attempt while streaming and retaining a bounded tail."""
     with JOB_TRANSITION_LOCK:
         with db() as con:
-            row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = con.execute("SELECT status, job_type, dry_run FROM jobs WHERE id=?", (job_id,)).fetchone()
         if not row or row["status"] not in {"starting", "running"}:
             return -15, ""
+        transfers = None
+        if row["job_type"] == "mirror" and cmd[0] == "debmirror":
+            transfers = MirrorTransferLog(bool(row["dry_run"]))
+            cmd = with_checksum_logging(cmd)
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -4937,13 +4949,22 @@ def run_streamed_process_attempt(
     try:
         assert proc.stdout is not None
         for line in proc.stdout:
-            log.write(line)
+            note = transfers.observe(line) if transfers else ""
+            if not (note and line.startswith("[DMM-local] ")):
+                log.write(line)
+            if note:
+                log.write(f"[{now_iso()}] {note}\n")
             log.flush()
+            # BADSIG handling must continue to use only the upstream output.
             captured.append(line)
             captured_size += len(line)
             while captured and captured_size > capture_limit:
                 captured_size -= len(captured.popleft())
-        return proc.wait(), "".join(captured)
+        result = proc.wait()
+        if transfers and (summary := transfers.summary()):
+            log.write(f"[{now_iso()}] {summary}\n")
+            log.flush()
+        return result, "".join(captured)
     finally:
         with RUNNING_PROCESSES_LOCK:
             if RUNNING_PROCESSES.get(job_id) is proc:
@@ -9003,6 +9024,15 @@ def classify_job_error(log_text: str, exit_code: Optional[int], error_message: s
             "action": "Prüfe Distributionen wie bookworm, bookworm-updates oder noble-updates sowie Host und Root-Pfad. Security-Repositories liegen häufig auf einem separaten Host/Root.",
             "missing_keys": missing_keys,
             "matching_keyrings": matching_keyrings,
+        }
+
+    if exit_code and CHECKSUM_FAILURE.search(diagnostic_log):
+        return {
+            **empty,
+            "type": "checksum",
+            "title": "Prüfsummenprüfung fehlgeschlagen",
+            "detail": "debmirror meldet eine Abweichung bei der Prüfung einer Datei. Ein abgeschlossener Download bestätigt nur die Übertragung.",
+            "action": "Prüfe den betroffenen Pfad und die vorherigen Meldungen. Bei einer laufenden Repository-Aktualisierung später erneut synchronisieren.",
         }
 
     if exit_code and exit_code != 0:
@@ -14067,8 +14097,8 @@ BUILTIN_HELP = {
     "en": "# DebMirror Manager\n\nThe detailed README.md documentation was not found. Check the project installation.\n",
 }
 BUILTIN_RELEASE_NOTES = {
-    "de": "# Release Notes\n\n## v1.0.9\n\n- Ersatz-Release-Notes. Normalerweise wird RELEASE_NOTES.de.md aus dem Projektordner gelesen.\n",
-    "en": "# Release Notes\n\n## v1.0.9\n\n- Fallback release notes. RELEASE_NOTES.md is normally loaded from the project directory.\n",
+    "de": "# Release Notes\n\n## v1.0.10\n\n- Ersatz-Release-Notes. Normalerweise wird RELEASE_NOTES.de.md aus dem Projektordner gelesen.\n",
+    "en": "# Release Notes\n\n## v1.0.10\n\n- Fallback release notes. RELEASE_NOTES.md is normally loaded from the project directory.\n",
 }
 
 # ---------------------------------------------------------------------------
