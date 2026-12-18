@@ -75,7 +75,7 @@ def run_test():
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
-        def run(case, expect, *, dry=False, tamper=False, package_error=False):
+        def run(case, expect, *, dry=False, tamper=False, package_error=False, options=""):
             target = app.MIRROR_BASE / case
             log = app.APP_LOG_DIR / (case + ".log")
             now = app.now_iso()
@@ -90,6 +90,10 @@ def run_test():
                     "INSERT INTO jobs(mirror_id,mirror_name,job_type,status,dry_run,started_at,log_path) "
                     "VALUES (?,?,'mirror','starting',?,?,?)", (mid, case, dry, now, str(log))
                 ).lastrowid
+            if options:
+                with app.db() as con:
+                    con.execute("UPDATE mirrors SET extra_options=?, keyring=? WHERE id=?",
+                                (options, "" if "--no-check-gpg" in options else str(ring), mid))
             if package_error:
                 with app.db() as con:
                     con.execute("UPDATE mirrors SET extra_options='--checksums' WHERE id=?", (mid,))
@@ -125,7 +129,9 @@ def run_test():
             if dry:
                 assert not hits and not path.exists()
             elif expect == "success":
-                assert path.read_bytes() == data and "Metadaten geprüft" in text
+                assert "Metadaten geprüft" in text
+                if "--ignore-missing-release" not in options:
+                    assert path.read_bytes() == data
             return codes, hits, text, path
 
         try:
@@ -145,6 +151,38 @@ def run_test():
             assert len(codes) == 2 and codes[0] != 0 and codes[1] == 0 and len(hits) == 1
             by_hash.unlink()
             assert len(run("missing-hash", "error")[1]) == 1
+
+            canonical.write_bytes(data)
+            by_hash.write_bytes(data)
+            allow = "--ignore-release-gpg"
+            disabled = "--no-check-gpg"
+            missing = "--ignore-missing-release"
+            assert "Release-Signatur geprüft" in run("still-signed", "success", options=allow)[2]
+            (dist / "Release.gpg").write_bytes(b"invalid signature")
+            codes, hits, message, _ = run("bad-signature", "error", options=allow)
+            assert codes == [0] and not hits and "Release-Signatur ungültig" in message
+            (dist / "Release.gpg").unlink()
+            (dist / "InRelease").unlink()
+            for case, option in (("disabled", disabled), ("unsigned", allow)):
+                codes, hits, message, _ = run(case, "success", options=option, tamper=True)
+                assert codes == [0] and len(hits) == 1 and "ohne Herkunftsnachweis" in message
+                assert "Release-Signatur geprüft" not in message and "Mirror-Zeitabgleich gestartet" in message
+            by_hash.write_bytes(b"x" * len(data))
+            codes, hits, message, _ = run("unsigned-corrupt", "error", options=disabled, tamper=True)
+            assert codes == [0] and len(hits) == 1 and "inkonsistent" in message
+            assert not run("strict-unsigned", "error")[1]
+            assert not run("missing-flag-only", "error", options=missing)[1]
+
+            (dist / "Release").unlink()
+            # Without Release, debmirror requests binary-all as well.
+            assert run("missing-index", "error", options=missing)[0][0] != 0
+            all_dir = dist / "main/binary-all"
+            all_dir.mkdir()
+            (all_dir / "Packages.gz").write_bytes(gzip.compress(b""))
+            codes, hits, message, _ = run("no-release", "success", options=missing)
+            assert codes == [0] and not hits and "Release-Datei fehlt (--ignore-missing-release)" in message
+            assert "Release-Signatur geprüft" not in message
+            assert not run("unapproved-missing", "error", options=disabled)[1]
         finally:
             server.shutdown()
             server.server_close()

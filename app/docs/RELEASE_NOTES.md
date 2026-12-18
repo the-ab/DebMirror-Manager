@@ -1,5 +1,12 @@
 # Release Notes
 
+## v1.1.1 (2026-12-18)
+
+- The final check honors each profile's GPG settings. With `--no-check-gpg`, the manager checks sizes and hashes from `Release` without verifying signatures.
+- `--ignore-release-gpg` permits missing signatures. Any signatures present must still be valid.
+- If the release file is unavailable during the download, `--ignore-missing-release` logs a warning and skips index checks only for the affected distribution.
+- Repairs via `by-hash` remain active when hashes are available. Unresolved inconsistencies and failed package rechecks still fail the job.
+
 ## v1.1.0 (2026-12-18)
 
 - The manager verifies the size and all available SHA256 and SHA512 hashes of mirrored indexes, including files reused from earlier runs.

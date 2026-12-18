@@ -2,13 +2,12 @@
 
 DebMirror Manager is a Docker-based web interface for managing local APT repository mirrors. It focuses on `debmirror`, while custom `lftp`, `rsync`, vendor synchronization, and maintenance scripts can also be uploaded, scheduled, executed, and monitored as controlled jobs.
 
-Current version: **1.1.0**
+Current version: **1.1.1**
 
-Version 1.1.0 checks repository metadata against signed release files before reporting a successful mirror job.
-
-- The manager verifies the size and all available SHA256 and SHA512 hashes of mirrored indexes, including files reused from earlier runs.
-- Missing or inconsistent downloads are fetched through `by-hash`. Replacement files must pass verification before installation.
-- Invalid signatures, unresolved inconsistencies and failed package rechecks mark the job as `error`, even when `debmirror` exits with code 0.
+- The final check honors each profile's GPG settings. With `--no-check-gpg`, the manager checks sizes and hashes from `Release` without verifying signatures.
+- `--ignore-release-gpg` permits missing signatures. Any signatures present must still be valid.
+- If the release file is unavailable during the download, `--ignore-missing-release` logs a warning and skips index checks only for the affected distribution.
+- Repairs via `by-hash` remain active when hashes are available. Unresolved inconsistencies and failed package rechecks still fail the job.
 
 ## Project status, affiliation, and licensing
 
@@ -54,7 +53,7 @@ DebMirror Manager can either be built locally from the release ZIP or started di
 ### Option A: Local build from the release ZIP
 
 ```bash
-unzip debmirror-manager-v1.1.0.zip
+unzip debmirror-manager-v1.1.1.zip
 cd debmirror-manager
 chmod +x install.sh update.sh set-admin-password.sh
 ./install.sh
@@ -70,10 +69,10 @@ The published image is available as:
 
 ```text
 ghcr.io/the-ab/debmirror-manager:latest
-ghcr.io/the-ab/debmirror-manager:v1.1.0
+ghcr.io/the-ab/debmirror-manager:v1.1.1
 ```
 
-`latest` follows the most recently published image. Use a concrete tag such as `v1.1.0` for controlled installations and reproducible updates.
+`latest` follows the most recently published image. Use a concrete tag such as `v1.1.1` for controlled installations and reproducible updates.
 
 The `docker-compose/` directory provides two standalone variants and full documentation for every ENV variable:
 
@@ -139,7 +138,7 @@ HTTP access lines are disabled by default so frequent live-log requests do not f
 
 Live logs use Server-Sent Events. Heartbeats keep quiet, long-running jobs connected. Leaving or reloading a job page is treated as a normal client disconnect and does not create a traceback.
 
-The locally built image has the fixed name `debmirror-manager:latest`. The published image variant uses `ghcr.io/the-ab/debmirror-manager:latest` or a version tag such as `ghcr.io/the-ab/debmirror-manager:v1.1.0`. The former Compose-generated image name `debmirror-manager-debmirror-manager:latest` is no longer created and is removed by maintenance scripts when it is unused.
+The locally built image has the fixed name `debmirror-manager:latest`. The published image variant uses `ghcr.io/the-ab/debmirror-manager:latest` or a version tag such as `ghcr.io/the-ab/debmirror-manager:v1.1.1`. The former Compose-generated image name `debmirror-manager-debmirror-manager:latest` is no longer created and is removed by maintenance scripts when it is unused.
 
 ## Updating
 
@@ -156,11 +155,11 @@ cp /path/to/debmirror-manager-vNEW.zip.sha256 updates/
 
 `update.sh` validates the ZIP version and SHA-256 checksum, creates backups, replaces project files, and rebuilds/restarts the local containers. Starting with v1.0.3, both an existing `docker-compose/.env` and `.env.no-nginx` are backed up and restored unchanged. Templates, Compose files, and local README files are updated to the new release.
 
-**ZIP update from v1.0.10 to v1.1.0:** Copy the ZIP and checksum into `updates/`, verify the checksum, and run the existing updater. Existing data and all three ENV files are preserved.
+**ZIP update from v1.1.0 to v1.1.1:** Copy the ZIP and checksum into `updates/`, verify the checksum, and run the existing updater. Existing data and all three ENV files are preserved.
 
 ```sh
-(cd updates && sha256sum -c debmirror-manager-v1.1.0.zip.sha256)
-bash ./update.sh --file updates/debmirror-manager-v1.1.0.zip
+(cd updates && sha256sum -c debmirror-manager-v1.1.1.zip.sha256)
+bash ./update.sh --file updates/debmirror-manager-v1.1.1.zip
 ```
 
 **One-time ZIP upgrade from v1.0.3 to v1.0.4:** The old updater does not know the new German policy files or `docs/`. Copy the ZIP and checksum file into `updates/`, verify the checksum, and use the new updater from the verified package. All three existing ENV files are preserved.
@@ -206,7 +205,7 @@ docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml pull
 docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml up -d
 ```
 
-For a pinned image, first set `DMM_IMAGE_TAG=v1.1.0` or the desired newer version in the selected ENV file. Persistent data under `DATA_PATH` and mirror content under `MIRROR_PATH` remain intact during container updates.
+For a pinned image, first set `DMM_IMAGE_TAG=v1.1.1` or the desired newer version in the selected ENV file. Persistent data under `DATA_PATH` and mirror content under `MIRROR_PATH` remain intact during container updates.
 
 ## Language and appearance
 
@@ -336,9 +335,15 @@ A full one-time pass for existing content is available under **Profiles → Acti
 
 ### Final metadata verification
 
-Every real mirror job requires a valid `InRelease` or a signed `Release` with `Release.gpg` for each selected distribution. The manager runs `gpgv` with the profile's keyring. When both signature forms are present, both must be valid and confirm the same content. The final check still requires a valid signature when using `--no-check-gpg`, `--ignore-release-gpg` or `--ignore-missing-release`. Check the keyring of older profiles before updating.
+By default, each distribution requires a valid `InRelease` or a signed `Release` with `Release.gpg`. The manager uses `gpgv` with the profile's keyring. If both signature forms are present, both must be valid and confirm the same content.
 
-This check runs independently of the package option `--checksums`. It reads locally present indexes listed in the signed release under `dists/` and tracks the actual metadata transfers of the current attempt. This includes package and source indexes, translations, Contents and DEP-11. For PDiff patches the manager checks the download hashes from the authenticated diff index. Unselected architectures and formats stay excluded. Large mirrors will see additional disk reads.
+- **Disable GPG verification** (`--no-check-gpg`) uses the hashes in `Release` without verifying signatures. The manager also tells `debmirror` to tolerate missing signature files for this run. The saved profile stays unchanged.
+- **Allow a missing release signature** (`--ignore-release-gpg`) permits an unsigned `Release`. Any invalid signature still fails the check.
+- **Allow a missing release file** (`--ignore-missing-release`) permits a release file to be unavailable during download. The manager logs a warning and skips index checks and repairs only for that distribution. This option alone does not permit an unsigned `Release`. Errors returned by `debmirror` still fail the job.
+
+Without a verified signature, hashes can only confirm consistency with the supplied release file. The source remains unauthenticated. The manager logs a warning. Even unsigned release files must contain usable SHA256 or SHA512 hashes.
+
+This check runs independently of the package option `--checksums`. It reads locally present indexes listed in the release file under `dists/` and tracks the actual metadata transfers of the current attempt. This includes package and source indexes, translations, Contents and DEP-11. For PDiff patches the manager checks the download hashes from the verified diff index. Unselected architectures and formats stay excluded. Large mirrors will see additional disk reads.
 
 For a mismatch the manager tries `by-hash/SHA512/…` or `by-hash/SHA256/…` in the same directory unless the source explicitly disables this. It checks the length and all listed strong hashes before atomically replacing each file. If `debmirror` fails during transfer, the manager can repair affected staged indexes and repeat the job once. The existing `BADSIG` retry policy remains separate.
 

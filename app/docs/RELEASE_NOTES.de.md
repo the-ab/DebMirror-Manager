@@ -1,5 +1,12 @@
 # Release Notes
 
+## v1.1.1 (2026-12-18)
+
+- Die Abschlussprüfung berücksichtigt die GPG-Einstellungen jedes Profils. Mit `--no-check-gpg` prüft der Manager Dateigrößen und Prüfsummen aus `Release` ohne Signaturprüfung.
+- `--ignore-release-gpg` erlaubt fehlende Signaturen. Vorhandene Signaturen müssen gültig sein.
+- Fehlt die Release-Datei beim Abruf, warnt der Manager mit `--ignore-missing-release` und überspringt die Indexprüfung nur für die betroffene Distribution.
+- Die Reparatur über `by-hash` bleibt bei vorhandenen Prüfsummen aktiv. Ungelöste Abweichungen und fehlgeschlagene Paketnachprüfungen führen weiterhin zum Fehlerstatus.
+
 ## v1.1.0 (2026-12-18)
 
 - Der Manager prüft die Größe und die SHA256- und SHA512-Prüfsummen der gespiegelten Indizes, soweit im signierten Release vorhanden. Die Prüfung umfasst auch wiederverwendete Dateien.

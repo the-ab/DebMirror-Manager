@@ -30,6 +30,7 @@ class Selection:
     suites: dict[str, str] = field(default_factory=dict)
     downloads: set[str] = field(default_factory=set)
     bad_packages: int = 0
+    missing_releases: set[str] = field(default_factory=set)
 
 
 def checked_path(value: str) -> str:
@@ -50,6 +51,8 @@ def read_selection(journal: Path) -> Selection:
             elif len(parts) == 2 and parts[0] == "index":
                 path = checked_path(parts[1])
                 result.downloads.add(path)
+            elif len(parts) == 2 and parts[0] == "missing-release":
+                result.missing_releases.add(checked_path(parts[1]))
             elif parts == ["bad-package"]:
                 result.bad_packages += 1
             else:
@@ -84,11 +87,12 @@ def regular_file(fd, name):
     return os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb")
 
 
-def verified_release(fd, keyring: str) -> bytes:
-    """Authenticate the exact bytes parsed below, also checking both forms if present."""
+def read_release(fd, keyring: str, *, check_gpg: bool, allow_unsigned: bool) -> tuple[bytes, bool]:
+    """Return the manifest bytes and whether their signature was verified."""
     with tempfile.TemporaryDirectory(prefix="dmm-release-") as tmp:
         work = Path(tmp)
-        for name in ("Release", "Release.gpg", "InRelease"):
+        files = ("Release", "Release.gpg", "InRelease") if check_gpg else ("Release",)
+        for name in files:
             try:
                 with regular_file(fd, name) as f:
                     data = f.read(16 * 1024 * 1024 + 1)
@@ -112,6 +116,11 @@ def verified_release(fd, keyring: str) -> bytes:
                 raise MetadataError("Release-Signatur ungültig oder Schlüssel nicht vertrauenswürdig.")
 
         plain = work / "Release"
+        if not check_gpg:
+            if not plain.exists():
+                raise MetadataError("Release-Datei für die Prüfsummenprüfung fehlt.")
+            return plain.read_bytes(), False
+
         detached = (work / "Release.gpg").exists()
         if detached:
             if not plain.exists():
@@ -122,10 +131,10 @@ def verified_release(fd, keyring: str) -> bytes:
             signed = (work / "verified").read_bytes()
             if plain.exists() and plain.read_bytes().replace(b"\r\n", b"\n") != signed.replace(b"\r\n", b"\n"):
                 raise MetadataError("InRelease und Release stimmen nicht überein.")
-            return signed
-        if not detached:
+            return signed, True
+        if not detached and not (allow_unsigned and plain.exists()):
             raise MetadataError("Signierte Release-Datei fehlt.")
-        return plain.read_bytes()
+        return plain.read_bytes(), detached
 
 
 def parse_release(data: bytes, *, suffix: str = ""):
@@ -203,8 +212,9 @@ def replace_from_hash(fd, filename, entry, upstream_dir, fetch, check_stop):
 
 
 def check_metadata(target, requested, keyring, selection, fetch, report, check_stop, *,
-                   staging=False, mirror_diffs=False):
-    """Check selected indexes and all locally published entries in the signed manifest.
+                   staging=False, mirror_diffs=False, check_gpg=True,
+                   allow_unsigned=False, allow_missing_release=False):
+    """Check selected indexes and all locally published entries in the release manifest.
 
     On native failure check only the fetched staging files. Even an HTTP 200
     followed by an unpacking error may require a repair and a complete retry.
@@ -261,15 +271,30 @@ def check_metadata(target, requested, keyring, selection, fetch, report, check_s
                 continue
             cache = ".temp/" + prefix[:-1]
             folder = cache if staging else prefix[:-1]
+            # A local deletion after a successful download must not turn a
+            # required check into an exception. Use this attempt's journal.
+            if dist in selection.missing_releases:
+                if not allow_missing_release:
+                    raise MetadataError(f"{dist} · Release-Datei fehlt.")
+                report(f"WARNUNG · {dist} · Release-Datei fehlt (--ignore-missing-release). "
+                       "Keine Metadatenprüfung oder by-hash-Reparatur für diese Distribution.")
+                continue
             with directory(root, folder) as suite:
-                fields, manifest = parse_release(verified_release(suite, keyring))
+                data, authenticated = read_release(suite, keyring, check_gpg=check_gpg,
+                                                   allow_unsigned=allow_unsigned)
+                fields, manifest = parse_release(data)
             aliases = {fields[k] for k in ("Suite", "Codename") if fields.get(k)}
             if aliases and not aliases.intersection({dist, local, dist.split("/")[0], local.split("/")[0]}):
                 raise MetadataError("Release gehört nicht zur angeforderten Distribution.")
-            report(f"{dist} · Release-Signatur geprüft.")
+            if authenticated:
+                report(f"{dist} · Release-Signatur geprüft.")
+            else:
+                reason = "GPG-Prüfung deaktiviert (--no-check-gpg)" if not check_gpg else (
+                    "Release-Signatur fehlt (--ignore-release-gpg)")
+                report(f"WARNUNG · {dist} · {reason}. Prüfe Größen und Prüfsummen ohne Herkunftsnachweis.")
             by_hash = fields.get("Acquire-By-Hash", "").lower() != "no"
 
-            # PDiff patches are authenticated indirectly through the signed Index.
+            # Verify each PDiff patch via its parent Index.
             patches = {}
             for path in sorted(paths - manifest.keys()):
                 parent, _, name = path.rpartition("/")
@@ -278,7 +303,8 @@ def check_metadata(target, requested, keyring, selection, fetch, report, check_s
                     paths.remove(path)
                     paths.add(parent + "/Index")
                 else:
-                    raise MetadataError(f"Keine signierte Prüfsumme für {prefix}{path}.")
+                    label = "signierte Prüfsumme" if authenticated else "Prüfsumme"
+                    raise MetadataError(f"Keine {label} für {prefix}{path}.")
 
             # debmirror keeps some downloads only in .temp (e.g. --diff=use).
             cached = set()
@@ -308,7 +334,7 @@ def check_metadata(target, requested, keyring, selection, fetch, report, check_s
                 entries = {parent + "/" + name: downloads[name] for name in names}
                 verify_files(root, location, prefix, dist, entries, set(entries), by_hash)
         if pending:
-            raise MetadataError("Metadaten konnten keiner signierten Distribution zugeordnet werden.")
+            raise MetadataError("Metadaten konnten keiner angeforderten Distribution zugeordnet werden.")
     finally:
         os.close(root)
     report(f"Metadaten geprüft {checked}, über by-hash repariert {repaired}, inkonsistent {failures}.")

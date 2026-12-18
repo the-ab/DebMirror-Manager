@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
+import io
 import shutil
 import subprocess
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -49,7 +51,8 @@ def signing(tmp_path_factory):
     subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "gpg-agent"], check=False)
 
 
-def check(root, key, *, need=(), response=DATA, staging=False, stop=lambda: None):
+def check(root, key, *, need=(), response=DATA, staging=False, stop=lambda: None,
+          report=lambda line: None, **options):
     called = []
 
     def fetch(path, out, size, check_stop):
@@ -60,8 +63,8 @@ def check(root, key, *, need=(), response=DATA, staging=False, stop=lambda: None
         return True
 
     selection = meta.Selection({"stable": "demo"}, {"dists/demo/" + x for x in need})
-    result = meta.check_metadata(root, ["stable"], key, selection, fetch, lambda line: None, stop,
-                                 staging=staging)
+    result = meta.check_metadata(root, ["stable"], key, selection, fetch, report, stop,
+                                 staging=staging, **options)
     return result, called
 
 
@@ -254,3 +257,103 @@ def test_error_diagnosis_is_bilingual_and_skips_success():
     result = app.classify_job_error(message, 1)
     assert result["type"] == "checksum"
     assert all(app.translate_text(result[k], "en") != result[k] for k in ("title", "detail", "action"))
+
+
+@pytest.mark.parametrize("opts", [{"check_gpg": False}, {"allow_unsigned": True}])
+@pytest.mark.parametrize("staged", [False, True])
+def test_unsigned_release_still_checks_and_repairs(tmp_path, opts, staged):
+    dist = (tmp_path / ".temp" if staged else tmp_path) / "dists/demo"
+    (dist / INDEX).parent.mkdir(parents=True)
+    (dist / "Release").write_bytes(release({INDEX: DATA}))
+    (dist / INDEX).write_bytes(b"bad")
+    messages = []
+    with pytest.raises(meta.MetadataError, match="inkonsistent"):
+        check(tmp_path, "", need=[INDEX], staging=staged, response=b"wrong", **opts)
+    assert (dist / INDEX).read_bytes() == b"bad"
+    count, urls = check(tmp_path, "", need=[INDEX], staging=staged, report=messages.append, **opts)
+    assert count == 1 and urls == [f"dists/stable/main/binary-amd64/by-hash/SHA256/{HASH}"]
+    assert (dist / INDEX).read_bytes() == DATA
+    assert any("WARNUNG" in line and "ohne Herkunftsnachweis" in line for line in messages)
+    assert not any("Release-Signatur geprüft" in line for line in messages)
+
+
+@pytest.mark.parametrize("form", ["Release.gpg", "InRelease"])
+@pytest.mark.parametrize("fault", ["unknown-key", "corrupt"])
+def test_missing_signature_option_rejects_bad_signatures(tmp_path, signing, form, fault):
+    dist = tmp_path / "dists/demo"
+    key = signing(dist, release({INDEX: DATA}), (form,))
+    if fault == "corrupt":
+        (dist / form).write_bytes(b"broken")
+    else:
+        key = str(tmp_path / "unknown.gpg")
+    with patch.object(meta, "replace_from_hash") as fetch, pytest.raises(meta.MetadataError, match="Signatur"):
+        check(tmp_path, key, need=[INDEX], allow_unsigned=True, allow_missing_release=True)
+    fetch.assert_not_called()
+
+
+def test_no_check_gpg_uses_plain_release_without_gpgv(tmp_path):
+    dist = tmp_path / "dists/demo"
+    (dist / INDEX).parent.mkdir(parents=True)
+    (dist / INDEX).write_bytes(DATA)
+    (dist / "Release").write_bytes(release({INDEX: DATA}))
+    (dist / "InRelease").write_bytes(b"untrusted")
+    with patch.object(meta.subprocess, "run") as verify:
+        assert check(tmp_path, "", check_gpg=False) == (0, [])
+    verify.assert_not_called()
+
+
+@pytest.mark.parametrize("opts", [{"check_gpg": False}, {"allow_unsigned": True}, {"allow_missing_release": True}])
+def test_relaxed_settings_cannot_skip_bad_release_or_missing_hashes(tmp_path, opts):
+    dist = tmp_path / "dists/demo"
+    dist.mkdir(parents=True)
+    for data in [b"", b"SHA256:\n invalid\n", release({"../../bad": DATA})]:
+        (dist / "Release").write_bytes(data)
+        with pytest.raises(meta.MetadataError):
+            check(tmp_path, "", **opts)
+
+
+def test_missing_release_is_explicit_and_scoped_to_journal_suite(tmp_path, signing):
+    journal = tmp_path / "journal"
+    journal.write_text("suite\tlegacy\tlegacy\nmissing-release\tlegacy\nindex\tdists/legacy/Packages.gz\n"
+                       "suite\tstable\tdemo\nindex\tdists/demo/" + INDEX + "\n")
+    selection = meta.read_selection(journal)
+    dist = tmp_path / "dists/demo"
+    key = signing(dist, release({INDEX: DATA}))
+    (dist / INDEX).parent.mkdir(parents=True)
+    (dist / INDEX).write_bytes(DATA)
+    messages = []
+    args = (tmp_path, ["stable", "legacy"], key, selection, None, messages.append, lambda: None)
+    with pytest.raises(meta.MetadataError, match="Release-Datei fehlt"):
+        meta.check_metadata(*args)
+    with patch.object(meta, "replace_from_hash") as repair:
+        assert meta.check_metadata(*args, allow_missing_release=True) == 0
+        assert any("legacy" in m and "WARNUNG" in m for m in messages)
+        assert any("stable" in m and "Signatur geprüft" in m for m in messages)
+        repair.assert_not_called()
+        (dist / INDEX).write_bytes(b"bad")
+        repair.return_value = False
+        with pytest.raises(meta.MetadataError, match="inkonsistent"):
+            meta.check_metadata(*args, allow_missing_release=True)
+        repair.assert_called_once()
+
+
+def test_missing_release_option_never_masks_local_loss_or_absent_signature(tmp_path):
+    dist = tmp_path / "dists/demo"
+    dist.mkdir(parents=True)
+    for data in [None, release({INDEX: DATA})]:
+        if data:
+            (dist / "Release").write_bytes(data)
+        with pytest.raises(meta.MetadataError, match="Signierte Release-Datei fehlt"):
+            check(tmp_path, "", allow_missing_release=True)
+    with pytest.raises(meta.MetadataError, match="unvollständig"):
+        meta.check_metadata(tmp_path, ["stable"], "", meta.Selection(), None, None, None,
+                            allow_missing_release=True)
+
+
+def test_signature_flags_in_values_do_not_override_profile():
+    from app import main as app
+    mirror = dict(target_path=str(app.MIRROR_BASE / "demo"), dists="stable",
+                  extra_options="--ignore=--no-check-gpg")
+    with patch.object(meta, "check_metadata") as verify:
+        app.verify_job_metadata(mirror, meta.Selection(), io.StringIO(), threading.Event())
+        assert verify.call_args.kwargs["check_gpg"] is True
