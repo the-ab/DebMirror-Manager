@@ -75,6 +75,7 @@ except Exception:  # pragma: no cover - dependency should be installed in contai
     Scrypt = None
 
 from app import APP_NAME, APP_RELEASE_DATE, APP_VERSION
+from app import metadata
 from app.transfer_log import CHECKSUM_FAILURE, MirrorTransferLog, with_checksum_logging
 from app.i18n import SUPPORTED_APPEARANCES, SUPPORTED_LANGUAGES, normalize_appearance, normalize_language, translate_html, translate_text
 
@@ -4924,7 +4925,7 @@ def run_streamed_process_attempt(
         transfers = None
         if row["job_type"] == "mirror" and cmd[0] == "debmirror":
             transfers = MirrorTransferLog(bool(row["dry_run"]))
-            cmd = with_checksum_logging(cmd)
+            cmd = with_checksum_logging(cmd, metadata=bool(process_env.get('DMM_METADATA_JOURNAL')))
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -4985,6 +4986,102 @@ def wait_for_badsig_retry(job_id: int, delay_seconds: int) -> bool:
         if remaining <= 0:
             return True
         time.sleep(min(1.0, remaining))
+
+
+def fetch_metadata_by_hash(mirror, remote, output, size, check_stop):
+    """Fetch one content-addressed index. Never log URLs, credentials or response bodies."""
+    method = mirror["method"]
+    timeout = min(120, max(5, int(mirror.get("timeout_seconds") or 30)))
+    host = mirror["host"].strip()
+    root = normalize_root_path(mirror["root_path"])
+    try:
+        if method == "rsync":
+            validate_rsync_host_value(host)
+            validate_rsync_module_path(root)
+            args = ["rsync", "--no-motd", "--copy-links", f"--timeout={timeout}", f"--max-size={size}"]
+            if int(mirror.get("rsync_ssh_enabled") or 0):
+                args.append("--rsh=" + rsync_ssh_rsh_command(mirror))
+            for option in shlex_split(rsync_options_value(mirror)):
+                if re.fullmatch(r"--port=\d{1,5}", option):
+                    args.append(option)
+            with tempfile.TemporaryDirectory(prefix="dmm-index-") as tmp:
+                dest = Path(tmp) / "index"
+                proc = subprocess.run([*args, "--", f"{host}::{root}/{remote}", str(dest)],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+                check_stop()
+                if proc.returncode or dest.is_symlink() or not dest.is_file() or dest.stat().st_size != size:
+                    return False
+                with dest.open("rb") as source:
+                    shutil.copyfileobj(source, output)
+                return True
+
+        validate_non_rsync_host_value(host)
+        if any(opt.startswith("--proxy=") for opt in parse_extra_options(mirror.get("extra_options") or "")):
+            # Do not silently bypass an explicitly requested proxy.
+            return False
+        if method == "ftp":
+            user = mirror.get("remote_user") or ""
+            if user:
+                auth = ":".join(urllib.parse.quote(value, safe="") for value in (user, mirror_remote_password_plain(mirror)))
+                host = auth + "@" + host
+            path = "/".join(filter(None, (root.removeprefix(":").strip("/"), remote)))
+            url = urllib.parse.urlunsplit(("ftp", host, "/" + urllib.parse.quote(path), "", ""))
+            response = safe_urlopen(url, timeout=timeout, allowed_schemes=("ftp",),
+                                    allow_private=True, allow_credentials=True)
+        else:
+            headers = mirror_timestamp_request_headers(mirror)
+            headers.update({"User-Agent": f"{APP_NAME}/{APP_VERSION} by-hash", "Accept-Encoding": "identity"})
+            req = urllib.request.Request(mirror_upstream_url(mirror, remote), headers=headers)
+            opener = _safe_outbound_opener(
+                ("https",) if method == "https" else ("http", "https"),
+                allow_private=True, allow_credentials=False, context=mirror_timestamp_ssl_context(mirror),
+            )
+            response = opener.open(req, timeout=timeout)
+        with response:
+            if method != "ftp" and response.status != 200:
+                return False
+            remaining = size
+            while True:
+                check_stop()
+                block = response.read(min(1024 * 1024, remaining + 1))
+                if not block:
+                    return remaining == 0
+                remaining -= len(block)
+                if remaining < 0:
+                    return False
+                output.write(block)
+    except urllib.error.HTTPError as error:
+        error.close()
+        return False
+    except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException):
+        return False
+
+
+def verify_job_metadata(mirror, selection, log, cancel_event, *, staging=False):
+    def report(message):
+        log.write(f"[{now_iso()}] {message}\n")
+        log.flush()
+
+    def check_stop():
+        if cancel_event.is_set():
+            raise MirrorTimeSyncCancelled("Metadatenprüfung gestoppt.")
+
+    def fetch(remote, output, size, stop):
+        return fetch_metadata_by_hash(mirror, remote, output, size, stop)
+
+    check_stop()
+    report("Prüfe fehlgeschlagene Metadatenabrufe im Arbeitsverzeichnis." if staging
+           else "Abschlussprüfung der Metadaten gegen signierte Release-Dateien gestartet.")
+    try:
+        count = metadata.check_metadata(
+            Path(normalize_target_path(mirror["target_path"])), csv_to_list(mirror["dists"]),
+            allowed_keyring_path(mirror.get("keyring") or ""), selection, fetch, report, check_stop,
+            staging=staging, mirror_diffs=mirror.get("diff_mode") == "mirror",
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise metadata.MetadataError("Signatur oder Metadaten konnten nicht sicher geprüft werden.") from exc
+    check_stop()
+    return count
 
 
 def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> None:
@@ -5061,20 +5158,61 @@ def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> 
                 else:
                     log.write(f"[{now_iso()}] Prozess-umask: 077 (Skriptausgaben bleiben standardmäßig nur für den Eigentümer zugänglich).\n")
                 log.flush()
+                verify_indexes = job_type == "mirror" and not job_dry_run
+                metadata_retry = False
+                if verify_indexes:
+                    if not mirror_for_job or cmd[0] != "debmirror":
+                        raise metadata.MetadataError("Mirror-Profil oder Befehl für die Abschlussprüfung fehlt.")
+                    # Never use new credentials, a different keyring or a different target
+                    # to repair indexes of an older queued command.
+                    expected = build_debmirror_command(mirror_for_job)
+                    if [arg for arg in cmd if not arg.startswith("--config-file=")] != expected:
+                        raise metadata.MetadataError("Mirror-Profil wurde seit dem Einreihen geändert.")
+                    cancel_event = threading.Event()
+                    with INTERNAL_JOB_CANCEL_EVENTS_LOCK:
+                        INTERNAL_JOB_CANCEL_EVENTS[job_id] = cancel_event
                 attempt_index = 0
                 while True:
                     if attempt_index > 0:
                         log.write(f"\n[{now_iso()}] BADSIG-Retry {attempt_index}/{len(DEBMIRROR_BADSIG_RETRY_DELAYS_SECONDS)} wird gestartet.\n")
                         log.flush()
 
-                    exit_code, attempt_output = run_streamed_process_attempt(
-                        job_id, cmd, log, process_env, process_umask, started_time
-                    )
+                    if verify_indexes:
+                        with tempfile.TemporaryDirectory(prefix="dmm-job-") as temp:
+                            journal = Path(temp) / "indexes"
+                            journal.touch(mode=0o600)
+                            attempt_env = {**process_env, "DMM_METADATA_JOURNAL": str(journal)}
+                            exit_code, attempt_output = run_streamed_process_attempt(
+                                job_id, cmd, log, attempt_env, process_umask, started_time
+                            )
+                            selection = metadata.read_selection(journal)
+                        if cancel_event.is_set():
+                            raise MirrorTimeSyncCancelled("Mirror-Job gestoppt.")
+                        if exit_code == 0:
+                            verify_job_metadata(mirror_for_job, selection, log, cancel_event)
+                            if selection.bad_packages:
+                                raise metadata.MetadataError(
+                                    f"Nachprüfung von {selection.bad_packages} Ersatzpaket(en) fehlgeschlagen."
+                                )
+                        elif (exit_code > 0 and not metadata_retry and selection.downloads
+                              and not should_retry_badsig(attempt_output)):
+                            # Failed canonical downloads can abort debmirror before publication.
+                            # Only a verified repair permits a single new, complete attempt.
+                            if verify_job_metadata(mirror_for_job, selection, log, cancel_event, staging=True):
+                                metadata_retry = True
+                                log.write(f"[{now_iso()}] Metadaten repariert. Einmalige Wiederholung des Mirror-Laufs.\n")
+                                continue
+                    else:
+                        exit_code, attempt_output = run_streamed_process_attempt(
+                            job_id, cmd, log, process_env, process_umask, started_time
+                        )
                     if exit_code == 0:
                         status = "success"
                         if job_type == "mirror" and not job_dry_run and mirror_for_job and mirror_time_sync_supported(mirror_for_job):
                             try:
-                                synchronize_mirror_timestamps(mirror_for_job, since_epoch=started_epoch, log=log)
+                                synchronize_mirror_timestamps(mirror_for_job, since_epoch=started_epoch, log=log, cancel_event=cancel_event)
+                            except MirrorTimeSyncCancelled:
+                                raise
                             except Exception as exc:  # timestamp preservation is best-effort
                                 log.write(f"[{now_iso()}] WARNUNG: Automatischer Mirror-Zeitabgleich konnte nicht vollständig ausgeführt werden: {exc}\n")
                                 log.write(f"[{now_iso()}] Der Mirror-Job bleibt erfolgreich; Inhalte und Signaturprüfung sind davon nicht betroffen.\n")
@@ -5117,6 +5255,11 @@ def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> 
                         log.write(f"[{now_iso()}] {error_message}\n")
                         break
                     attempt_index += 1
+        except metadata.MetadataError as exc:
+            status = "error"
+            exit_code = exit_code or 1
+            error_message = f"Integritätsprüfung fehlgeschlagen · {exc}"
+            log.write(f"[{now_iso()}] FEHLER: {error_message}\n")
         except MirrorTimeSyncCancelled as exc:
             exit_code = -15
             status = "stopped"
@@ -5193,11 +5336,11 @@ def stop_job(job_id: int) -> None:
                 return
             con.execute("UPDATE jobs SET status='stopping' WHERE id=?", (job_id,))
 
+    with INTERNAL_JOB_CANCEL_EVENTS_LOCK:
+        cancel_event = INTERNAL_JOB_CANCEL_EVENTS.get(job_id)
+    if cancel_event is not None:
+        cancel_event.set()
     if (row["job_type"] or "") == "time_sync":
-        with INTERNAL_JOB_CANCEL_EVENTS_LOCK:
-            cancel_event = INTERNAL_JOB_CANCEL_EVENTS.get(job_id)
-        if cancel_event is not None:
-            cancel_event.set()
         return
 
     proc: Optional[subprocess.Popen]
@@ -8924,6 +9067,15 @@ def classify_job_error(log_text: str, exit_code: Optional[int], error_message: s
         "good signature" in text or "everything ok" in text or "all done" in text
     ) and not any(p in text for p in ("no_pubkey", "can't check signature", "errsig")):
         return empty
+
+    if exit_code and "integritätsprüfung fehlgeschlagen" in text:
+        return {
+            **empty,
+            "type": "checksum",
+            "title": "Integritätsprüfung fehlgeschlagen",
+            "detail": "Signatur, Größe oder Prüfsumme konnte nicht bestätigt werden.",
+            "action": "Prüfe den genannten Pfad, die Release-Signatur und den Keyring. Starte den Job nach Behebung erneut.",
+        }
 
     missing_keys = extract_missing_pubkeys(diagnostic_log)
     matching_keyrings: List[Dict[str, Any]] = []

@@ -50,7 +50,7 @@ def signing(tmp_path_factory):
     subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "gpg-agent"], check=False)
 
 
-def check(root, key, *, need=(), bad=(), response=DATA, staging=False, stop=lambda: None):
+def check(root, key, *, need=(), response=DATA, staging=False, stop=lambda: None):
     called = []
 
     def fetch(path, out, size, check_stop):
@@ -60,8 +60,7 @@ def check(root, key, *, need=(), bad=(), response=DATA, staging=False, stop=lamb
         out.write(response)
         return True
 
-    selection = meta.Selection({"stable": "demo"}, {"dists/demo/" + x for x in need},
-                               {"dists/demo/" + x for x in bad})
+    selection = meta.Selection({"stable": "demo"}, {"dists/demo/" + x for x in need})
     result = meta.check_metadata(root, ["stable"], key, selection, fetch, lambda line: None, stop,
                                  staging=staging)
     return result, called
@@ -148,12 +147,12 @@ def test_symlink_never_followed(tmp_path, signing):
     assert not list(out.iterdir())
 
 
-def test_retry_repairs_only_failed_staged_indexes(tmp_path, signing):
+def test_retry_repairs_only_fetched_staged_indexes(tmp_path, signing):
     dist = tmp_path / ".temp/dists/demo"
     key = signing(dist, release({INDEX: DATA, "other": DATA}))
     (dist / INDEX).parent.mkdir(parents=True)
     (dist / "other").write_bytes(b"unrelated")
-    assert check(tmp_path, key, bad=[INDEX], staging=True)[0] == 1
+    assert check(tmp_path, key, need=[INDEX], staging=True)[0] == 1
     assert (dist / INDEX).read_bytes() == DATA
     assert (dist / "other").read_bytes() == b"unrelated"
     assert not (tmp_path / "dists").exists()

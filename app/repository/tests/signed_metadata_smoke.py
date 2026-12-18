@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run inside the app image with --network=none and no production volumes."""
+import gzip
+import hashlib
+import http.server
+import os
+import secrets
+import subprocess
+import tempfile
+import threading
+from email.utils import formatdate
+from pathlib import Path
+from unittest.mock import patch
+
+
+def run_test():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        os.environ.update(APP_SECRET_KEY=secrets.token_hex(32), GNUPGHOME=str(base / "gnupg"))
+        for var in ("APP_DATA_DIR", "APP_BACKUP_DIR", "APP_KEYRING_DIR", "APP_LOG_DIR", "MIRROR_BASE",
+                    "IMPORT_SCRIPT_DIR", "USER_SCRIPT_DIR", "JOB_AUTH_CONFIG_DIR"):
+            os.environ[var] = str(base / var)
+        with patch("threading.Thread.start"):
+            from app import main as app
+
+        def cmd(*args):
+            return subprocess.check_output(args, stderr=subprocess.PIPE)
+
+        (base / "gnupg").mkdir(mode=0o700)
+        cmd("gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
+            "--quick-generate-key", "Local Test <qa@example.invalid>", "ed25519", "sign", "1d")
+        ring = app.APP_KEYRING_DIR / "test.gpg"
+        ring.write_bytes(cmd("gpg", "--export"))
+        dist = base / "deb/dists/stable"
+        pkgdir = dist / "main/binary-amd64"
+        pkgdir.mkdir(parents=True)
+        pkg = "pool/main/d/demo/demo_1.0_amd64.deb"
+        payload = b"fixture package data\n"
+        (base / "deb" / pkg).parent.mkdir(parents=True)
+        (base / "deb" / pkg).write_bytes(payload)
+        control = ("Package: demo\nVersion: 1.0\nArchitecture: amd64\nDescription: Fixture\n"
+                   f"Filename: {pkg}\nSize: {len(payload)}\nMD5sum: {hashlib.md5(payload).hexdigest()}\n"
+                   f"SHA256: {hashlib.sha256(payload).hexdigest()}\n\n")
+        (pkgdir / "Packages").write_text(control)
+        (pkgdir / "Release").write_text("Archive: stable\nComponent: main\nArchitecture: amd64\n")
+        canonical = pkgdir / "Packages.gz"
+        data = gzip.compress(control.encode())
+        canonical.write_bytes(data)
+        release = ("Origin: Demo\nLabel: Demo\nSuite: stable\nCodename: stable\n"
+                   f"Date: {formatdate(usegmt=True)}\nArchitectures: amd64\nComponents: main\n"
+                   "Acquire-By-Hash: yes\nDescription: Test\n")
+        for field, checksum in [("MD5Sum", hashlib.md5), ("SHA256", hashlib.sha256)]:
+            release += field + ":\n"
+            for f in pkgdir.iterdir():
+                body = f.read_bytes()
+                release += f" {checksum(body).hexdigest()} {len(body)} {f.relative_to(dist)}\n"
+        (dist / "Release").write_text(release)
+        for flag, name in (("--detach-sign", "Release.gpg"), ("--clearsign", "InRelease")):
+            cmd("gpg", "--batch", "--armor", flag, "-o", str(dist / name), str(dist / "Release"))
+        by_hash = pkgdir / "by-hash/SHA256" / hashlib.sha256(data).hexdigest()
+        by_hash.parent.mkdir(parents=True)
+        by_hash.write_bytes(data)
+        requests = []
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args):
+                super().__init__(*args, directory=tmp)
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests.append(self.path)
+                super().do_GET()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def run(case, expect, *, dry=False, tamper=False):
+            target = app.MIRROR_BASE / case
+            log = app.APP_LOG_DIR / (case + ".log")
+            now = app.now_iso()
+            with app.db() as con:
+                mid = con.execute(
+                    "INSERT INTO mirrors(name,method,host,root_path,target_path,dists,sections,archs,"
+                    "keyring,rsync_extra,extra_options,diff_mode,source_mode,created_at,updated_at) "
+                    "VALUES (?,'http',?,':deb/',?,'stable','main','amd64',?,'none','','none','nosource',?,?)",
+                    (case, f"127.0.0.1:{server.server_port}", str(target), str(ring), now, now),
+                ).lastrowid
+                jid = con.execute(
+                    "INSERT INTO jobs(mirror_id,mirror_name,job_type,status,dry_run,started_at,log_path) "
+                    "VALUES (?,?,'mirror','starting',?,?,?)", (mid, case, dry, now, str(log))
+                ).lastrowid
+            argv = app.build_debmirror_command(app.get_mirror(mid), dry_run=dry)
+            path = target / canonical.relative_to(base / "deb")
+            native = app.run_streamed_process_attempt
+            codes = []
+            requests.clear()
+
+            def process(*args):
+                result = native(*args)
+                codes.append(result[0])
+                if tamper and not result[0]:
+                    path.write_bytes(b"x" * len(data))
+                return result
+
+            with patch.object(app, "run_streamed_process_attempt", side_effect=process), \
+                    patch.object(app, "notify_job_finished") as notify:
+                app.run_job_thread(jid, argv, log, "test")
+            with app.db() as con:
+                row = con.execute("SELECT status,exit_code FROM jobs WHERE id=?", (jid,)).fetchone()
+            text = log.read_text()
+            hits = [x for x in requests if "/by-hash/" in x]
+            print(case, codes, tuple(row), "by-hash", len(hits), flush=True)
+            if row["status"] != expect:
+                print(text[-1680:], flush=True)
+            assert row["status"] == expect and (row["exit_code"] == 0) == (expect == "success")
+            assert notify.call_args.args[1] == expect and notify.call_args.kwargs['dry_run'] == dry
+            assert not list(target.rglob(".dmm-index-*"))
+            if dry:
+                assert not hits and not path.exists()
+            elif expect == "success":
+                assert path.read_bytes() == data and "Metadaten geprüft" in text
+            return codes, hits, text, path
+
+        try:
+            assert not run("clean", "success")[1]
+            assert not run("dry", "success", dry=True)[1]
+            assert len(run("final", "success", tamper=True)[1]) == 1
+            by_hash.write_bytes(b"b" * len(data))
+            codes, hits, message, path = run("unresolved", "error", tamper=True)
+            assert codes == [0] and len(hits) == 1 and path.read_bytes() == b"x" * len(data)
+            assert "Integritätsprüfung fehlgeschlagen" in message and "Mirror-Zeitabgleich gestartet" not in message
+            by_hash.write_bytes(data)
+            canonical.write_bytes(b"x" * len(data))
+            codes, hits, message, path = run("staged", "success")
+            assert len(codes) == 2 and codes[0] != 0 and codes[1] == 0 and len(hits) == 1
+            by_hash.unlink()
+            assert len(run("missing-hash", "error")[1]) == 1
+        finally:
+            server.shutdown()
+            server.server_close()
+            cmd("gpgconf", "--kill", "gpg-agent")
+
+
+if __name__ == "__main__":
+    run_test()
