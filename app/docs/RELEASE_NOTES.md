@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.0.10 (2026-12-18)
+
+- Timestamp sync uses the same HTTP and HTTPS URLs for `:deb/` and `deb`. Existing profiles need no changes.
+- Both automatic and manual timestamp sync skip `project/trace/`. Local trace files stay in place.
+- With `--checksums` enabled, logs distinguish local checksum mismatches from size mismatches for existing package files. They show planned downloads, reported transfers and retries separately. Failed jobs with checksum errors get a dedicated diagnosis.
+
 ## v1.0.9 (2026-12-12)
 
 - Schedules remember targets already queued for a slot. Stopping a queued job prevents a late start. The storage guard allows eligible jobs through.

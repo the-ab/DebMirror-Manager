@@ -2,16 +2,13 @@
 
 DebMirror Manager is a Docker-based web interface for managing local APT repository mirrors. It focuses on `debmirror`, while custom `lftp`, `rsync`, vendor synchronization, and maintenance scripts can also be uploaded, scheduled, executed, and monitored as controlled jobs.
 
-Current version: **1.0.9**
+Current version: **1.0.10**
 
-Version 1.0.9 speeds up the dashboard and improves scheduling, job cancellation and health checks.
+Version 1.0.10 corrects HTTP timestamp synchronization and explains repeat downloads in job logs.
 
-- Schedules remember targets already queued for a slot. Stopping a queued job prevents a late start. The storage guard allows eligible jobs through.
-- The dashboard loads job data, schedules and sizes in batches. English pages reuse repeated translations within each response.
-- Health checks run independently of the scheduler. Configure consecutive results for alerts and recovery and review the last 20 results for each target.
-- Live logs stay connected during startup and resume from the last event after a disconnect. The browser keeps up to 200,000 characters while the log file stays intact.
-- Job diagnostics identify explicit rsync dry-run refusals. A regular sync never starts automatically in response.
-- Concurrent settings changes are protected. A failed restore rolls back the database and changed files.
+- Timestamp sync uses the same HTTP and HTTPS URLs for `:deb/` and `deb`. Existing profiles need no changes.
+- Both automatic and manual timestamp sync skip `project/trace/`. Local trace files stay in place.
+- With `--checksums` enabled, logs distinguish local checksum mismatches from size mismatches for existing package files. They show planned downloads, reported transfers and retries separately. Failed jobs with checksum errors get a dedicated diagnosis.
 
 ## Project status, affiliation, and licensing
 
@@ -57,7 +54,7 @@ DebMirror Manager can either be built locally from the release ZIP or started di
 ### Option A: Local build from the release ZIP
 
 ```bash
-unzip debmirror-manager-v1.0.9.zip
+unzip debmirror-manager-v1.0.10.zip
 cd debmirror-manager
 chmod +x install.sh update.sh set-admin-password.sh
 ./install.sh
@@ -73,10 +70,10 @@ The published image is available as:
 
 ```text
 ghcr.io/the-ab/debmirror-manager:latest
-ghcr.io/the-ab/debmirror-manager:v1.0.9
+ghcr.io/the-ab/debmirror-manager:v1.0.10
 ```
 
-`latest` follows the most recently published image. Use a concrete tag such as `v1.0.9` for controlled installations and reproducible updates.
+`latest` follows the most recently published image. Use a concrete tag such as `v1.0.10` for controlled installations and reproducible updates.
 
 The `docker-compose/` directory provides two standalone variants and full documentation for every ENV variable:
 
@@ -142,7 +139,7 @@ HTTP access lines are disabled by default so frequent live-log requests do not f
 
 Live logs use Server-Sent Events. Heartbeats keep quiet, long-running jobs connected. Leaving or reloading a job page is treated as a normal client disconnect and does not create a traceback.
 
-The locally built image has the fixed name `debmirror-manager:latest`. The published image variant uses `ghcr.io/the-ab/debmirror-manager:latest` or a version tag such as `ghcr.io/the-ab/debmirror-manager:v1.0.9`. The former Compose-generated image name `debmirror-manager-debmirror-manager:latest` is no longer created and is removed by maintenance scripts when it is unused.
+The locally built image has the fixed name `debmirror-manager:latest`. The published image variant uses `ghcr.io/the-ab/debmirror-manager:latest` or a version tag such as `ghcr.io/the-ab/debmirror-manager:v1.0.10`. The former Compose-generated image name `debmirror-manager-debmirror-manager:latest` is no longer created and is removed by maintenance scripts when it is unused.
 
 ## Updating
 
@@ -159,11 +156,11 @@ cp /path/to/debmirror-manager-vNEW.zip.sha256 updates/
 
 `update.sh` validates the ZIP version and SHA-256 checksum, creates backups, replaces project files, and rebuilds/restarts the local containers. Starting with v1.0.3, both an existing `docker-compose/.env` and `.env.no-nginx` are backed up and restored unchanged. Templates, Compose files, and local README files are updated to the new release.
 
-**ZIP update from v1.0.8 to v1.0.9:** Copy the ZIP and checksum into `updates/`, verify the checksum, and run the existing updater. Existing data and all three ENV files are preserved.
+**ZIP update from v1.0.9 to v1.0.10:** Copy the ZIP and checksum into `updates/`, verify the checksum, and run the existing updater. Existing data and all three ENV files are preserved.
 
 ```sh
-(cd updates && sha256sum -c debmirror-manager-v1.0.9.zip.sha256)
-bash ./update.sh --file updates/debmirror-manager-v1.0.9.zip
+(cd updates && sha256sum -c debmirror-manager-v1.0.10.zip.sha256)
+bash ./update.sh --file updates/debmirror-manager-v1.0.10.zip
 ```
 
 **One-time ZIP upgrade from v1.0.3 to v1.0.4:** The old updater does not know the new German policy files or `docs/`. Copy the ZIP and checksum file into `updates/`, verify the checksum, and use the new updater from the verified package. All three existing ENV files are preserved.
@@ -209,7 +206,7 @@ docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml pull
 docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml up -d
 ```
 
-For a pinned image, first set `DMM_IMAGE_TAG=v1.0.9` or the desired newer version in the selected ENV file. Persistent data under `DATA_PATH` and mirror content under `MIRROR_PATH` remain intact during container updates.
+For a pinned image, first set `DMM_IMAGE_TAG=v1.0.10` or the desired newer version in the selected ENV file. Persistent data under `DATA_PATH` and mirror content under `MIRROR_PATH` remain intact during container updates.
 
 ## Language and appearance
 
@@ -327,6 +324,8 @@ Passwords are encrypted in SQLite, never returned to forms or APIs, and are not 
 
 ### HTTP/HTTPS timestamps and mirror timestamp sync
 
+Older profiles may have a root such as `:deb/`. Timestamp sync now handles the leading colon like `debmirror` and requests `/deb/`. Both automatic and full sync skip the entire `project/trace/` directory at the mirror root, including files left by previous containers. Trace creation and mirroring are unchanged.
+
 After a successful non-dry-run HTTP or HTTPS mirror job, DebMirror Manager attempts to apply the upstream `Last-Modified` timestamp to files created or changed during that specific run. The automatic pass only scans files whose local modification time changed since the job started, so it does not perform a complete additional traversal of an existing mirror.
 
 Each file is checked with HTTP `HEAD` first. If the upstream server does not support or blocks `HEAD`, or if the header is absent, one minimal `GET` request with `Range: bytes=0-0` is attempted. A valid `Last-Modified` value changes only the local modification time. File contents, signatures, ownership, and permissions are not changed. Missing or invalid headers, HTTP errors, and individual network failures are logged and skipped and never turn an otherwise successful mirror job into an error.
@@ -334,6 +333,15 @@ Each file is checked with HTTP `HEAD` first. If the upstream server does not sup
 Directories are included as well. If the directory URL ending in `/` exposes a valid `Last-Modified` header, that timestamp is used directly. Otherwise the directory may inherit the newest timestamp of a directly contained file or directory that was successfully synchronized. If neither source is available, the existing directory timestamp remains unchanged.
 
 A full one-time pass for existing content is available under **Profiles → Actions → Mirror timestamp sync** and on the profile detail page. It runs as a separate queued job with a live log and stop support and is available only for HTTP and HTTPS profiles. A full pass over a large mirror can generate many HTTP requests; concurrency and request timeout can be limited with `MIRROR_TIME_SYNC_WORKERS` and `MIRROR_TIME_SYNC_TIMEOUT_SECONDS`.
+
+### Checksums and repeat downloads
+
+Enable **Verify checksums** (`--checksums`) in the profile to check the contents of local packages even when their size matches. This can add disk reads on large mirrors. Existing settings are preserved. The manager reports the result of the check performed by `debmirror` on existing files under `pool/` without reading them again. The debmirror state cache can skip checks for known files.
+
+- A local checksum or size mismatch identifies the path and the reason for selecting it again. A dry run only reports the need for another download.
+- Enable progress or verbose output to correlate `Getting` and `ok` for the same path. `Retrying` indicates another transfer attempt. Each job attempt has a summary of the observed events. The manager tracks up to 1024 pending paths at once and reports when it reaches the limit.
+- A completed transfer does not confirm a new checksum comparison. Quiet output and rsync batches can omit individual transfer confirmations. `Cleanup mirror` removes obsolete files.
+- Logging does not trigger extra downloads. GPG signature checks and `BADSIG` handling are unchanged.
 
 ## Profile generator
 
