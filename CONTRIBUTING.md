@@ -22,7 +22,7 @@ Do not create `*.en.md` files. Whenever an information document is added or chan
 
 ## Local checks
 
-Run `python scripts/check_release.py` to check the latest commit in a temporary directory. It reports the commit and test ZIP SHA-256 and runs the repository checks, syntax checks and tests. Add `--compose` to validate all Compose variants. Add `--upgrade-from v1.0.9` to test the file upgrade from a trusted previous Git revision. Both options require Docker Compose. The check publishes nothing and starts no containers.
+Run `python scripts/check_release.py` to check the latest commit in a temporary directory. It reports the commit and test ZIP SHA-256 and runs the repository checks, syntax checks and tests. Add `--compose` to validate all Compose variants. Add `--upgrade-from v1.0.10` to test the file upgrade from a trusted previous Git revision. Both options require Docker Compose. The check publishes nothing and starts no containers.
 
 Use Python 3.13 and install the locked production dependencies plus the development tools:
 
@@ -49,6 +49,7 @@ A Docker build should also complete successfully:
 
 ```bash
 docker build --pull=false -t debmirror-manager:test .
+docker run --rm --network none -i debmirror-manager:test python -B - < tests/signed_metadata_smoke.py
 docker compose config --quiet
 docker compose --env-file docker-compose/.env.example -f docker-compose/compose.yaml config --quiet
 docker compose --env-file docker-compose/.env.no-nginx.example -f docker-compose/compose.no-nginx.yaml config --quiet
