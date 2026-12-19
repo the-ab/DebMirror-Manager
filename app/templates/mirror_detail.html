@@ -212,7 +212,7 @@
         <td><a href="{{ url_for('job_detail', job_id=j.id) }}">#{{ j.id }}</a></td>
         <td><span class="badge {{ j.status }}">{{ j.status }}</span></td>
         <td>{{ 'Ja' if j.dry_run else 'Nein' }}</td>
-        <td>{{ j.started_at }}</td>
+        <td>{{ j.started_at or '-' }}</td>
         <td>{{ j.finished_at or '-' }}</td>
         <td>{{ j.duration_h or '-' }}</td>
         <td>{{ j.exit_code if j.exit_code is not none else '-' }}</td>

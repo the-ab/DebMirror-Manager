@@ -5,7 +5,8 @@
   <div>
     <h1>Job #{{ job.id }} - <span translate="no">{{ job.mirror_name }}</span></h1>
     <p>Typ: <strong>{{ 'Mirror-Zeitabgleich' if job.job_type == 'time_sync' else (job.job_type or 'mirror') }}</strong>{% if job.script_name %} · Script: <code>{{ job.script_name }}</code>{% endif %}</p>
-    <p>Status: <span id="status" class="badge {{ job.status }}">{{ job.status }}</span> | Start: {{ job.started_at }} | Ende: <span id="finished-at">{{ job.finished_at or '-' }}</span> | Dauer: <strong id="duration">{{ job.duration_h or '-' }}</strong></p>
+    {% if job.queued_at %}<p><span>Eingereiht</span> {{ job.queued_at }} · <span>Wartezeit</span> <span id="wait">{{ job.wait_h }}</span></p>{% endif %}
+    <p>Status: <span id="status" class="badge {{ job.status }}">{{ job.status }}</span> | Start: <span id="started-at">{{ job.started_at or '-' }}</span> | Ende: <span id="finished-at">{{ job.finished_at or '-' }}</span> | Dauer: <strong id="duration">{{ job.duration_h or '-' }}</strong></p>
   </div>
   <div class="actions">
     <a class="button" href="{{ url_for('jobs') }}">Zurück zu Jobs</a>
@@ -41,6 +42,8 @@
 (function() {
   const log = document.getElementById('log');
   const status = document.getElementById('status');
+  const startedAt = document.getElementById('started-at');
+  const wait = document.getElementById('wait');
   const finishedAt = document.getElementById('finished-at');
   const duration = document.getElementById('duration');
   let userPinnedBottom = true;
@@ -67,10 +70,15 @@
     if (userPinnedBottom) log.scrollTop = log.scrollHeight;
     if (data.status) status.textContent = data.status;
   });
-  source.addEventListener('status', function(event) {
-    const data = JSON.parse(event.data);
+  function updateTiming(data) {
     status.textContent = data.status;
     status.className = 'badge ' + data.status;
+    startedAt.textContent = data.started_at || '-';
+    if (wait) wait.textContent = data.wait_h || '-';
+    duration.textContent = data.duration_h || '-';
+  }
+  source.addEventListener('status', function(event) {
+    updateTiming(JSON.parse(event.data));
   });
   function setDiagnosisHtml(html) {
     const wrapper = document.getElementById('diagnosis-wrapper');
@@ -115,10 +123,8 @@
 
   source.addEventListener('done', function(event) {
     const data = JSON.parse(event.data);
-    status.textContent = data.status;
-    status.className = 'badge ' + data.status;
+    updateTiming(data);
     if (data.finished_at) finishedAt.textContent = data.finished_at;
-    if (data.duration_h) duration.textContent = data.duration_h;
     if (data.diagnosis_html) setDiagnosisHtml(data.diagnosis_html);
     source.close();
     setTimeout(function() { refreshDiagnosis(1); }, 500);

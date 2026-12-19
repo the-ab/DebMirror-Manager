@@ -52,7 +52,7 @@
           <td>{{ 'Mirror-Zeitabgleich' if j.job_type == 'time_sync' else (j.job_type or 'mirror') }}</td>
           <td><span class="badge {{ j.status }}">{{ j.status }}</span></td>
           <td>{{ 'Ja' if j.dry_run else 'Nein' }}</td>
-          <td>{{ j.started_at }}</td>
+          <td>{{ j.started_at or '-' }}</td>
           <td>{{ j.finished_at or '-' }}</td>
           <td>{{ j.duration_h or '-' }}</td>
           <td>{{ j.exit_code if j.exit_code is not none else '-' }}</td>
