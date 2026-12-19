@@ -7,6 +7,8 @@ Aktuelle Version: **1.1.2**
 - Die Abschlussprüfung akzeptiert Unterschiede durch die OpenPGP-Klartextsignatur bei Zeilenenden, abschließenden Leerzeichen und Tabulatoren. Das behebt Fehlalarme bei Docker und SCPCom.
 - Ein Verweis auf die oberste Datei `Release` in ihrer eigenen Prüfsummenliste löst bei Webmin keinen Fehler mehr aus. Untergeordnete `Release`-Dateien bleiben Teil der Indexprüfung.
 - Für Profile mit GPG-Prüfung prüft der Manager vorhandene Signaturen weiterhin am Original. Unterschiedliche Inhalte und nicht reparierbare Prüfsummenfehler stoppen den Job.
+- Eine erfolgreiche manuelle Größenberechnung entfernt die erledigte Vormerkung sofort aus der Warteschlange und dem Zähler. Neuere Vormerkungen bleiben erhalten.
+- Wer die Größenberechnung für ein Skriptziel startet, bleibt mit der Rückmeldung im Dashboard oder in der Skriptübersicht.
 
 ## Projektstatus, Unabhängigkeit und Lizenz
 
@@ -540,6 +542,8 @@ Die Größenberechnung nutzt einen Cache. Die automatische Berechnung nach Zeitp
 Regeln:
 
 - einzelner Refresh betrifft nur das ausgewählte Profil oder Skriptziel
+- Beim Aktualisieren der Skript-Zielgröße bleibt die Rückmeldung auf der Ausgangsseite sichtbar. Das Skript selbst wird dabei nicht gestartet.
+- Eine manuelle Berechnung entfernt die zugehörige Vormerkung, sobald das Ergebnis erfolgreich gespeichert ist. Wartende und fehlgeschlagene Versuche sowie neu hinzugekommene Vormerkungen bleiben berücksichtigt.
 - **↻ Alle** im Dashboard fordert eine Berechnung aller vorhandenen, eindeutig aufgelösten Mirror- und Skript-Zielverzeichnisse an
 - manuell gestartete Jobs lösen keine automatische Größenberechnung aus
 - automatische Größenberechnung entsteht nur nach beendeten Zeitplan-Jobs

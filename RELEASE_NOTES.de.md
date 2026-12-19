@@ -5,6 +5,8 @@
 - Die Abschlussprüfung akzeptiert Unterschiede durch die OpenPGP-Klartextsignatur bei Zeilenenden, abschließenden Leerzeichen und Tabulatoren. Das behebt Fehlalarme bei Docker und SCPCom.
 - Ein Verweis auf die oberste Datei `Release` in ihrer eigenen Prüfsummenliste löst bei Webmin keinen Fehler mehr aus. Untergeordnete `Release`-Dateien bleiben Teil der Indexprüfung.
 - Für Profile mit GPG-Prüfung prüft der Manager vorhandene Signaturen weiterhin am Original. Unterschiedliche Inhalte und nicht reparierbare Prüfsummenfehler stoppen den Job.
+- Eine erfolgreiche manuelle Größenberechnung entfernt die erledigte Vormerkung sofort aus der Warteschlange und dem Zähler. Neuere Vormerkungen bleiben erhalten.
+- Wer die Größenberechnung für ein Skriptziel startet, bleibt mit der Rückmeldung im Dashboard oder in der Skriptübersicht.
 
 ## v1.1.1 (2026-12-18)
 

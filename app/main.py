@@ -3526,7 +3526,7 @@ def _size_cache_row(path_value: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _write_size_cache(path_value: str, *, status: str, exists_flag: int = 0, bytes_value: Optional[int] = None, error: str = "", started_at: str = "", calculated_at: str = "") -> None:
+def _write_size_cache(path_value: str, *, status: str, exists_flag: int = 0, bytes_value: Optional[int] = None, error: str = "", started_at: str = "", calculated_at: str = "") -> bool:
     try:
         with db() as con:
             con.execute(
@@ -3544,8 +3544,10 @@ def _write_size_cache(path_value: str, *, status: str, exists_flag: int = 0, byt
                 """,
                 (path_value, bytes_value, exists_flag, status, error, started_at, calculated_at, now_iso()),
             )
+        return True
     except Exception as exc:
         add_event("warning", f"Größen-Cache konnte nicht geschrieben werden: {exc}")
+        return False
 
 
 def _size_worker(path_value: str) -> None:
@@ -3564,16 +3566,28 @@ def _size_worker(path_value: str) -> None:
                 calculated_at=old.get("calculated_at") or "",
             )
             return
+        # Only acknowledge work that was pending before du started. A new
+        # job can finish during du, even within the same timestamp second.
+        covered = [item for item in pending_auto_size_calculations() if item["path"] == path_value]
         info = direct_path_size_info(path_value, size_calc_timeout_seconds())
-        _write_size_cache(
-            path_value,
-            status=info.get("status") or "ok",
-            exists_flag=1 if info.get("exists") else 0,
-            bytes_value=info.get("bytes"),
-            error=info.get("error") or "",
-            started_at=started,
-            calculated_at=now_iso(),
-        )
+        status = info.get("status") or "ok"
+        with SETTINGS_LOCK:
+            current = pending_auto_size_calculations()
+            if any(item["path"] == path_value and item not in covered for item in current):
+                return  # Keep the newer job's pending cache entry and marker.
+            saved = _write_size_cache(
+                path_value,
+                status=status,
+                exists_flag=1 if info.get("exists") else 0,
+                bytes_value=info.get("bytes"),
+                error=info.get("error") or "",
+                started_at=started,
+                calculated_at=now_iso(),
+            )
+            if saved and status == "ok" and info.get("bytes") is not None and covered:
+                remaining = [item for item in current if item not in covered]
+                if len(remaining) != len(current):
+                    save_pending_auto_size_calculations(remaining)
     except subprocess.TimeoutExpired:
         old = _size_cache_row(path_value) or {}
         _write_size_cache(path_value, status="timeout", exists_flag=1 if Path(path_value).exists() else 0, bytes_value=old.get("bytes"), error="Größenberechnung dauerte zu lange. Der Wert der letzten Prüfung bleibt erhalten.", started_at=started, calculated_at=now_iso())
@@ -6009,7 +6023,7 @@ def next_scheduled_job_time(now: dt.datetime) -> Optional[dt.datetime]:
 
 def size_cache_calculated_after(path_value: str, ts: dt.datetime) -> bool:
     row = _size_cache_row(str(Path(path_value)))
-    if not row:
+    if not row or row.get("status") != "ok" or row.get("bytes") is None:
         return False
     calculated = parse_dt_value(row.get("calculated_at") or "")
     return bool(calculated and calculated >= ts)
@@ -8787,10 +8801,13 @@ def user_scripts_page():
                     flash("Größenberechnung für dieses Benutzerskript-Ziel wurde gestartet.", "success")
                 else:
                     flash("Größenberechnung läuft bereits oder wartet, bis keine Jobs mehr laufen und Kapazität frei ist.", "info")
-                return redirect(url_for("user_scripts_page"))
-            raise ValueError("Unbekannte Aktion.")
+            else:
+                raise ValueError("Unbekannte Aktion.")
         except Exception as exc:
             flash(str(exc), "danger")
+        if action == "recalculate_size":
+            endpoint = "dashboard" if request.form.get("return_to") == "dashboard" else "user_scripts_page"
+            return redirect(url_for(endpoint))
     return render_template("user_scripts.html", scripts=enrich_user_script_runtime_info(list_user_scripts()), user_script_dir=str(USER_SCRIPT_DIR))
 
 

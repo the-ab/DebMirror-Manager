@@ -7,6 +7,8 @@ Current version: **1.1.2**
 - The final check accepts OpenPGP cleartext formatting differences in line endings, trailing spaces and tabs. This fixes false alarms on Docker and SCPCom mirrors.
 - A checksum entry for the top-level `Release` file in its own manifest no longer fails Webmin jobs. Nested `Release` files still undergo index verification.
 - Profiles with GPG verification still check signatures against the original files. Different content and unrepaired checksum mismatches still fail the job.
+- A successful manual size refresh immediately clears the completed pending entry and updates the queue count. Newer requests remain pending.
+- Refreshing a script target's size keeps you on the dashboard or the scripts page and shows the result there.
 
 ## Project status, affiliation, and licensing
 
@@ -252,6 +254,8 @@ Important behavior:
 - Name, status, type, and size columns can be sorted in either direction.
 - Size sorting uses raw byte values rather than formatted KiB/GiB/TiB text.
 - Administrators see a refresh button next to every configured mirror or script target size.
+- Refreshing a script target's size keeps you on the page where you requested it and leaves the script itself idle.
+- A manual refresh clears the matching pending entry after the measured size is saved. Waiting or failed attempts and newer requests leave work pending.
 - **Refresh all** processes every existing configured target directory, removes duplicate paths, skips missing paths, and uses the background size queue.
 - Dashboard blocks can be repositioned and resized. The saved layout applies across browsers.
 
