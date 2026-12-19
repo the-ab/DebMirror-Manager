@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 import secrets
@@ -11,6 +12,7 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from pathlib import Path
 
 
@@ -87,6 +89,20 @@ def regular_file(fd, name):
     return os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb")
 
 
+def same_release_content(plain: bytes, verified: bytes) -> bool:
+    """Compare cleartext with gpgv output only after signature verification.
+
+    OpenPGP cleartext signing strips trailing spaces and tabs (RFC 9580 §7).
+    A final line ending may be added before the signature. Preserve blank
+    lines, indentation and all other bytes. Never rewrite the signed files.
+    """
+    def lines(data):
+        for line in io.BytesIO(data):
+            yield line.removesuffix(b"\r\n").removesuffix(b"\n").rstrip(b" \t")
+
+    return plain == verified or all(a == b for a, b in zip_longest(lines(plain), lines(verified)))
+
+
 def read_release(fd, keyring: str, *, check_gpg: bool, allow_unsigned: bool) -> tuple[bytes, bool]:
     """Return the manifest bytes and whether their signature was verified."""
     with tempfile.TemporaryDirectory(prefix="dmm-release-") as tmp:
@@ -129,7 +145,7 @@ def read_release(fd, keyring: str, *, check_gpg: bool, allow_unsigned: bool) -> 
         if (work / "InRelease").exists():
             verify("--output", "verified", "InRelease")
             signed = (work / "verified").read_bytes()
-            if plain.exists() and plain.read_bytes().replace(b"\r\n", b"\n") != signed.replace(b"\r\n", b"\n"):
+            if plain.exists() and not same_release_content(plain.read_bytes(), signed):
                 raise MetadataError("InRelease und Release stimmen nicht überein.")
             return signed, True
         if not detached and not (allow_unsigned and plain.exists()):
@@ -159,12 +175,16 @@ def parse_release(data: bytes, *, suffix: str = ""):
                 raise MetadataError("Ungültige Prüfsummenzeile in Release.")
             digest, size, name = words
             path = checked_path(name.removeprefix("./"))
-            if path in {"Release", "Release.gpg", "InRelease"}:
+            if path in {"Release.gpg", "InRelease"} or (suffix and path == "Release"):
                 raise MetadataError("Release verweist auf sich selbst.")
             entry = entries.setdefault(path, Entry(int(size)))
             if entry.size != int(size) or section in entry.hashes:
                 raise MetadataError("Widersprüchliche Prüfsummenangaben in Release.")
             entry.hashes[section] = digest.lower()
+    # Some archive generators include the input Release header in the
+    # manifest. The top-level Release is the manifest, never a repair target.
+    # Keep nested index files such as main/binary-amd64/Release.
+    entries.pop("Release", None)
     if not entries:
         raise MetadataError("Keine SHA256- oder SHA512-Prüfsummen in Release.")
     return fields, entries

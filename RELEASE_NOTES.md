@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.1.2 (2026-12-19)
+
+- The final check accepts OpenPGP cleartext formatting differences in line endings, trailing spaces and tabs. This fixes false alarms on Docker and SCPCom mirrors.
+- A checksum entry for the top-level `Release` file in its own manifest no longer fails Webmin jobs. Nested `Release` files still undergo index verification.
+- Profiles with GPG verification still check signatures against the original files. Different content and unrepaired checksum mismatches still fail the job.
+
 ## v1.1.1 (2026-12-18)
 
 - The final check honors each profile's GPG settings. With `--no-check-gpg`, the manager checks sizes and hashes from `Release` without verifying signatures.
