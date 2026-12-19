@@ -1,5 +1,15 @@
 # Release Notes
 
+## v1.1.3 (2026-12-19)
+
+- The job list and dashboard show the actual start of scheduled and manual jobs. Runtime starts with the first execution.
+- Job details show queue time and wait duration separately. Start and runtime update while the job runs.
+- Jobs cancelled before starting have no runtime. Retries preserve the first start time.
+
+A schedule can queue several jobs at once. With a concurrency limit of one, each subsequent job starts when the previous one finishes. For example, a job queued at 02:00 and running from 02:10 to 02:13 shows ten minutes of waiting and three minutes of runtime.
+
+The API reports the enqueue time in `queued_at`. The `started_at` field stays empty until execution begins. The upgrade migrates pending jobs. Completed jobs keep their previous timestamps because older databases did not store their actual start separately.
+
 ## v1.1.2 (2026-12-19)
 
 - The final check accepts OpenPGP cleartext formatting differences in line endings, trailing spaces and tabs. This fixes false alarms on Docker and SCPCom mirrors.

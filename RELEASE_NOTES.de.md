@@ -1,5 +1,15 @@
 # Release Notes
 
+## v1.1.3 (2026-12-19)
+
+- Die Jobübersicht und das Dashboard zeigen bei Zeitplan- und manuellen Jobs den tatsächlichen Start. Die Laufzeit beginnt mit der ersten Ausführung.
+- Die Jobdetails zeigen Einreihungszeit und Wartezeit getrennt. Start und Dauer aktualisieren sich während des Laufs.
+- Jobs, die vor dem Start gestoppt werden, haben keine Laufzeit. Wiederholungsversuche behalten den ersten Startzeitpunkt.
+
+Der Zeitplan kann mehrere Jobs gleichzeitig einreihen. Bei einem Parallelitätslimit von eins beginnt jeder weitere Job erst, wenn der vorherige beendet ist. Ein um 02:00 Uhr eingereihter Job, der von 02:10 bis 02:13 Uhr läuft, zeigt zehn Minuten Wartezeit und drei Minuten Laufzeit.
+
+Die API liefert die Einreihungszeit in `queued_at`. Bis zum Start bleibt `started_at` leer. Das Update übernimmt noch wartende Jobs. Bereits abgeschlossene Jobs behalten ihre bisherigen Zeitangaben, da die ursprüngliche Startzeit in älteren Datenbanken nicht separat gespeichert wurde.
+
 ## v1.1.2 (2026-12-19)
 
 - Die Abschlussprüfung akzeptiert Unterschiede durch die OpenPGP-Klartextsignatur bei Zeilenenden, abschließenden Leerzeichen und Tabulatoren. Das behebt Fehlalarme bei Docker und SCPCom.

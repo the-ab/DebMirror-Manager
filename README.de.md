@@ -2,13 +2,11 @@
 
 DebMirror Manager ist eine Docker-basierte WebUI für lokale APT-Repository-Spiegel. Der Schwerpunkt liegt auf `debmirror`; zusätzlich können eigene Benutzerskripte wie `lftp`-, `rsync`- oder Hersteller-Sync-Skripte als Jobs ausgeführt, geplant und überwacht werden.
 
-Aktuelle Version: **1.1.2**
+Aktuelle Version: **1.1.3**
 
-- Die Abschlussprüfung akzeptiert Unterschiede durch die OpenPGP-Klartextsignatur bei Zeilenenden, abschließenden Leerzeichen und Tabulatoren. Das behebt Fehlalarme bei Docker und SCPCom.
-- Ein Verweis auf die oberste Datei `Release` in ihrer eigenen Prüfsummenliste löst bei Webmin keinen Fehler mehr aus. Untergeordnete `Release`-Dateien bleiben Teil der Indexprüfung.
-- Für Profile mit GPG-Prüfung prüft der Manager vorhandene Signaturen weiterhin am Original. Unterschiedliche Inhalte und nicht reparierbare Prüfsummenfehler stoppen den Job.
-- Eine erfolgreiche manuelle Größenberechnung entfernt die erledigte Vormerkung sofort aus der Warteschlange und dem Zähler. Neuere Vormerkungen bleiben erhalten.
-- Wer die Größenberechnung für ein Skriptziel startet, bleibt mit der Rückmeldung im Dashboard oder in der Skriptübersicht.
+- Die Jobübersicht und das Dashboard zeigen bei Zeitplan- und manuellen Jobs den tatsächlichen Start. Die Laufzeit beginnt mit der ersten Ausführung.
+- Die Jobdetails zeigen Einreihungszeit und Wartezeit getrennt. Start und Dauer aktualisieren sich während des Laufs.
+- Jobs, die vor dem Start gestoppt werden, haben keine Laufzeit. Wiederholungsversuche behalten den ersten Startzeitpunkt.
 
 ## Projektstatus, Unabhängigkeit und Lizenz
 
@@ -53,7 +51,7 @@ DebMirror Manager kann entweder lokal aus dem Release-ZIP gebaut oder direkt als
 ### Variante A: Lokaler Build aus dem Release-ZIP
 
 ```bash
-unzip debmirror-manager-v1.1.2.zip
+unzip debmirror-manager-v1.1.3.zip
 cd debmirror-manager
 chmod +x install.sh update.sh set-admin-password.sh
 ./install.sh
@@ -69,10 +67,10 @@ Das veröffentlichte Image steht unter folgenden Namen bereit:
 
 ```text
 ghcr.io/the-ab/debmirror-manager:latest
-ghcr.io/the-ab/debmirror-manager:v1.1.2
+ghcr.io/the-ab/debmirror-manager:v1.1.3
 ```
 
-`latest` folgt dem jeweils zuletzt veröffentlichten Image. Für kontrollierte Installationen und reproduzierbare Updates sollte ein konkreter Versions-Tag wie `v1.1.2` verwendet werden.
+`latest` folgt dem jeweils zuletzt veröffentlichten Image. Für kontrollierte Installationen und reproduzierbare Updates sollte ein konkreter Versions-Tag wie `v1.1.3` verwendet werden.
 
 Der Ordner `docker-compose/` enthält zwei eigenständige Varianten sowie eine vollständige Beschreibung aller ENV-Variablen:
 
@@ -136,7 +134,7 @@ WSGI_LOG_LEVEL=info
 
 Live-Logs verwenden Server-Sent Events. Heartbeats halten auch ausgabearme, lange Jobs offen; ein normales Verlassen oder Neuladen der Jobseite wird nicht als Anwendungsfehler protokolliert.
 
-Das lokal gebaute WebUI-Image besitzt fest den eindeutigen Namen `debmirror-manager:latest`. Die veröffentlichte Image-Variante verwendet dagegen `ghcr.io/the-ab/debmirror-manager:latest` beziehungsweise einen Versions-Tag wie `ghcr.io/the-ab/debmirror-manager:v1.1.2`. Die frühere automatisch erzeugte Doppelbezeichnung `debmirror-manager-debmirror-manager:latest` wird vom Wartungsskript bei späteren Rebuilds oder Updates entfernt, sofern sie nicht mehr von einem alten Container verwendet wird. Beim erstmaligen Wechsel von einem älteren Updater kann das ungenutzte Alt-Image noch vorhanden bleiben; es kann dann einmalig mit `docker image rm debmirror-manager-debmirror-manager:latest` entfernt werden.
+Das lokal gebaute WebUI-Image besitzt fest den eindeutigen Namen `debmirror-manager:latest`. Die veröffentlichte Image-Variante verwendet dagegen `ghcr.io/the-ab/debmirror-manager:latest` beziehungsweise einen Versions-Tag wie `ghcr.io/the-ab/debmirror-manager:v1.1.3`. Die frühere automatisch erzeugte Doppelbezeichnung `debmirror-manager-debmirror-manager:latest` wird vom Wartungsskript bei späteren Rebuilds oder Updates entfernt, sofern sie nicht mehr von einem alten Container verwendet wird. Beim erstmaligen Wechsel von einem älteren Updater kann das ungenutzte Alt-Image noch vorhanden bleiben; es kann dann einmalig mit `docker image rm debmirror-manager-debmirror-manager:latest` entfernt werden.
 
 ## Update
 
@@ -153,11 +151,11 @@ cp /pfad/zur/debmirror-manager-vNEU.zip.sha256 updates/
 
 `update.sh` prüft ZIP-Version und SHA-256, erstellt Sicherungen, ersetzt die Projektdateien und baut/startet die lokalen Container neu. Ab v1.0.3 werden im eigenständigen `docker-compose/`-Ordner sowohl eine vorhandene `.env` als auch `.env.no-nginx` gesichert und unverändert wiederhergestellt. Die Vorlagen, Compose-Dateien und lokalen README-Dateien werden dagegen auf den neuen Release-Stand aktualisiert.
 
-**ZIP-Update von v1.1.1 auf v1.1.2:** ZIP und SHA-Datei nach `updates/` kopieren, die Prüfsumme prüfen und den vorhandenen Updater ausführen. Vorhandene Daten und alle drei ENV-Dateien bleiben erhalten.
+**ZIP-Update von v1.1.2 auf v1.1.3:** ZIP und SHA-Datei nach `updates/` kopieren, die Prüfsumme prüfen und den vorhandenen Updater ausführen. Vorhandene Daten und alle drei ENV-Dateien bleiben erhalten.
 
 ```sh
-(cd updates && sha256sum -c debmirror-manager-v1.1.2.zip.sha256)
-bash ./update.sh --file updates/debmirror-manager-v1.1.2.zip
+(cd updates && sha256sum -c debmirror-manager-v1.1.3.zip.sha256)
+bash ./update.sh --file updates/debmirror-manager-v1.1.3.zip
 ```
 
 **Einmaliger ZIP-Übergang von v1.0.3 auf v1.0.4:** Der alte Updater kennt die neuen deutschen Richtliniendateien und `docs/` noch nicht. ZIP und SHA-Datei zunächst nach `updates/` kopieren, die Prüfsumme prüfen und dann den neuen Updater aus dem geprüften Paket verwenden. Die drei vorhandenen ENV-Dateien bleiben erhalten.
@@ -203,7 +201,7 @@ docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml pull
 docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml up -d
 ```
 
-Bei einem festen Tag wird zuerst `DMM_IMAGE_TAG=v1.1.2` beziehungsweise die gewünschte neuere Version in der verwendeten ENV-Datei eingetragen. Persistente Daten unter `DATA_PATH` und Mirror-Inhalte unter `MIRROR_PATH` bleiben beim Containerupdate erhalten.
+Bei einem festen Tag wird zuerst `DMM_IMAGE_TAG=v1.1.3` beziehungsweise die gewünschte neuere Version in der verwendeten ENV-Datei eingetragen. Persistente Daten unter `DATA_PATH` und Mirror-Inhalte unter `MIRROR_PATH` bleiben beim Containerupdate erhalten.
 
 ## Sprache und Darstellung
 
@@ -505,6 +503,10 @@ Auf der Mirror-Detailseite kann ein Client-Export erzeugt werden. Der Export ent
 Der Client-Export verwendet nur den Profil-Keyring des ausgewählten Mirror-Profils und enthält dadurch keine unnötigen Zusatzkeys. Vor dem Export können die Suites und Architekturen ausgewählt werden, die der Client wirklich verwenden soll. Dadurch muss ein Client nicht automatisch alle im Mirror-Profil gespiegelten Suites gleichzeitig als Paketquelle aktivieren.
 
 ## Jobs und Logs
+
+Der Zeitplan kann mehrere Jobs gleichzeitig einreihen. Bei einem Parallelitätslimit von eins beginnt jeder weitere Job erst, wenn der vorherige beendet ist. Ein um 02:00 Uhr eingereihter Job, der von 02:10 bis 02:13 Uhr läuft, zeigt zehn Minuten Wartezeit und drei Minuten Laufzeit.
+
+Die API liefert die Einreihungszeit in `queued_at`. Bis zum Start bleibt `started_at` leer. Das Update übernimmt noch wartende Jobs. Bereits abgeschlossene Jobs behalten ihre bisherigen Zeitangaben, da die ursprüngliche Startzeit in älteren Datenbanken nicht separat gespeichert wurde.
 
 Alle Jobs laufen über dieselbe Warteschlange. Jobseiten zeigen Status, Quelle, Startzeit, Endzeit, Dauer, Exit-Code und Logausgabe. Laufende Jobs streamen Live-Logs. Nach Job-Ende wird die Fehlerauswertung oberhalb des Logs aktualisiert, ohne die komplette Seite neu zu laden.
 
