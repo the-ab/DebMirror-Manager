@@ -157,6 +157,7 @@
                     {% if is_admin %}
                     <form method="post" action="{{ url_for('user_scripts_page') }}" class="inline size-refresh-form"><input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                       <input type="hidden" name="action" value="recalculate_size">
+                      <input type="hidden" name="return_to" value="dashboard">
                       <input type="hidden" name="script_name" value="{{ script.name }}">
                       <button type="submit" class="icon-button size-refresh-button" title="Skript-Zielgröße jetzt neu berechnen" aria-label="Zielgröße für {{ script.name }} neu berechnen">↻</button>
                     </form>

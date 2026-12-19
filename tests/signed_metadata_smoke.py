@@ -53,9 +53,12 @@ def run_test():
         for f in pkgdir.iterdir():
             body = f.read_bytes()
             release += f" {hashlib.sha256(body).hexdigest()} {len(body)} {f.relative_to(dist)}\n"
-        (dist / "Release").write_text(release)
-        for flag, name in (("--detach-sign", "Release.gpg"), ("--clearsign", "InRelease")):
-            cmd("gpg", "--batch", "--armor", flag, "-o", str(dist / name), str(dist / "Release"))
+        def sign_release(text):
+            (dist / "Release").write_text(text)
+            for flag, name in (("--detach-sign", "Release.gpg"), ("--clearsign", "InRelease")):
+                cmd("gpg", "--batch", "--yes", "--armor", flag, "-o", str(dist / name), str(dist / "Release"))
+
+        sign_release(release)
         by_hash = pkgdir / "by-hash/SHA256" / hashlib.sha256(data).hexdigest()
         by_hash.parent.mkdir(parents=True)
         by_hash.write_bytes(data)
@@ -135,6 +138,19 @@ def run_test():
             return codes, hits, text, path
 
         try:
+            header = b"Suite: stable\n"
+            self_entry = f" {hashlib.sha256(header).hexdigest()} {len(header)} Release\n"
+            for case, text in (
+                ("docker", release.removesuffix("\n")),
+                ("scpcom", release.replace("Components: main\n", "Components: main \n")),
+                ("webmin", release + self_entry),
+            ):
+                sign_release(text)
+                codes, hits, message, path = run(case, "success")
+                assert codes == [0] and not hits and "Release-Signatur geprüft" in message
+                assert (path.parents[2] / "Release").read_bytes() == text.encode()
+                assert "Mirror-Zeitabgleich gestartet" in message
+            sign_release(release)
             assert not run("clean", "success")[1]
             assert not run("dry", "success", dry=True)[1]
             assert len(run("final", "success", tamper=True)[1]) == 1

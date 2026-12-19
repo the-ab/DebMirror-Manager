@@ -357,3 +357,80 @@ def test_signature_flags_in_values_do_not_override_profile():
     with patch.object(meta, "check_metadata") as verify:
         app.verify_job_metadata(mirror, meta.Selection(), io.StringIO(), threading.Event())
         assert verify.call_args.kwargs["check_gpg"] is True
+
+
+@pytest.mark.parametrize("release_bytes", [
+    b"Suite: stable\nComponents: main", b"Suite: stable \t\nComponents: main\t\n",
+    b"Suite: stable\r\nComponents: main\r\n",
+])
+def test_cleartext_line_formatting_only(release_bytes):
+    assert meta.same_release_content(release_bytes, b"Suite: stable\nComponents: main\n")
+
+
+@pytest.mark.parametrize("different", [
+    b"Suite: testing\nComponents: main\n", b"Suite:  stable\nComponents: main\n",
+    b" Suite: stable\nComponents: main\n", b"Suite: stable\n\nComponents: main\n",
+    b"Suite: stable\nComponents: main\n\n", b"Suite: stable\rComponents: main\n",
+    b"Suite: stable\nComponents: main\x00\n",
+])
+def test_cleartext_comparison_preserves_structure(different):
+    assert not meta.same_release_content(different, b"Suite: stable\nComponents: main\n")
+
+
+@pytest.mark.parametrize("style", ["docker", "scpcom"])
+def test_signed_metadata_can_round_trip_cleartext_formatting(tmp_path, signing, style):
+    dist = tmp_path / "dists/demo"
+    data = release({INDEX: DATA})
+    if style == "docker":
+        data = data.removesuffix(b"\n")
+    else:
+        data = data.replace(b"Suite: stable\n", b"Suite: stable \n")
+    key = signing(dist, data)
+    (dist / INDEX).parent.mkdir(parents=True)
+    (dist / INDEX).write_bytes(DATA)
+    assert check(tmp_path, key, need=[INDEX]) == (0, [])
+    assert (dist / "Release").read_bytes() == data
+
+
+def test_detached_signature_still_covers_original_bytes(tmp_path, signing):
+    dist = tmp_path / "dists/demo"
+    data = release({INDEX: DATA})
+    key = signing(dist, data)
+    (dist / "Release").write_bytes(data.removesuffix(b"\n"))
+    with pytest.raises(meta.MetadataError, match="Signatur"):
+        check(tmp_path, key)
+
+
+def test_two_valid_signatures_with_different_checksums_fail(tmp_path, signing):
+    dist = tmp_path / "dists/demo"
+    key = signing(dist, release({INDEX: DATA}), ("InRelease",))
+    signing(dist, release({INDEX: b"bad"}), ("Release.gpg",))
+    with pytest.raises(meta.MetadataError, match="stimmen nicht"):
+        check(tmp_path, key)
+
+
+@pytest.mark.parametrize("name", ["Release", "./Release"])
+def test_manifest_header_is_not_a_repair_target(tmp_path, signing, name):
+    dist = tmp_path / "dists/demo"
+    nested = "main/binary-amd64/Release"
+    header = b"Suite: stable\n"
+    data = release({name: header, nested: DATA, INDEX: DATA})
+    data += f"SHA512:\n {hashlib.sha512(header).hexdigest()} {len(header)} {name}\n".encode()
+    key = signing(dist, data)
+    (dist / INDEX).parent.mkdir(parents=True)
+    (dist / INDEX).write_bytes(DATA)
+    (dist / nested).write_bytes(b"bad")
+    assert check(tmp_path, key) == (1, [f"dists/stable/main/binary-amd64/by-hash/SHA256/{HASH}"])
+    assert (dist / "Release").read_bytes() == data and (dist / nested).read_bytes() == DATA
+    with pytest.raises(meta.MetadataError, match="Keine signierte"):
+        check(tmp_path, key, need=["Release"])
+
+
+def test_self_entry_is_not_a_standalone_index_or_permission_to_replace_signature():
+    with pytest.raises(meta.MetadataError, match="Keine SHA256"):
+        meta.parse_release(release({"Release": DATA}))
+    for reserved in ("Release.gpg", "InRelease"):
+        with pytest.raises(meta.MetadataError, match="verweist"):
+            meta.parse_release(release({reserved: DATA, INDEX: DATA}))
+    with pytest.raises(meta.MetadataError, match="Widersprüchliche"):
+        meta.parse_release(release({"Release": DATA, "./Release": DATA, INDEX: DATA}))
