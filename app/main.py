@@ -5851,7 +5851,7 @@ def cleanup_old_jobs_and_logs() -> Dict[str, int]:
             SELECT id, log_path
             FROM jobs
             WHERE status NOT IN ('queued','starting','running','stopping')
-              AND COALESCE(finished_at, started_at) < ?
+              AND COALESCE(NULLIF(finished_at, ''), NULLIF(started_at, ''), NULLIF(queued_at, '')) < ?
             ORDER BY id ASC
             """,
             (cutoff_s,),
