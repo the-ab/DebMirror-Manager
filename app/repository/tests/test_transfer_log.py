@@ -134,7 +134,7 @@ def test_stream_observes_mirror_only_and_keeps_raw_retry_input(tmp_path, monkeyp
         assert "Prüfsumme 1" in log.getvalue()
         assert start.call_args.args[0][-2].endswith("/debmirror-log.conf")
     else:
-        assert log.getvalue() == original
+        assert log.getvalue().split("\n", 1)[1] == original
         assert start.call_args.args[0] == ["debmirror", "--checksums", "/mirror/demo"]
 
 

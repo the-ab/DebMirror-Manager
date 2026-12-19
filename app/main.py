@@ -703,6 +703,11 @@ def init_db() -> None:
             con.execute("ALTER TABLE jobs ADD COLUMN job_type TEXT NOT NULL DEFAULT 'mirror'")
         if "script_name" not in job_columns:
             con.execute("ALTER TABLE jobs ADD COLUMN script_name TEXT NOT NULL DEFAULT ''")
+        if "queued_at" not in job_columns:
+            # Older versions recorded enqueue time as the start. Only pending
+            # jobs can be corrected unambiguously without rewriting history.
+            con.execute("ALTER TABLE jobs ADD COLUMN queued_at TEXT NOT NULL DEFAULT ''")
+            con.execute("UPDATE jobs SET queued_at=started_at, started_at='' WHERE status IN ('queued', 'starting')")
         if "log_deleted_at" not in job_columns:
             con.execute("ALTER TABLE jobs ADD COLUMN log_deleted_at TEXT DEFAULT ''")
 
@@ -819,12 +824,15 @@ def format_duration_between(started_at: str, finished_at: str = "") -> str:
 def enrich_job_duration(job: Dict[str, Any]) -> Dict[str, Any]:
     finished = job.get("finished_at") or ""
     status = job.get("status") or ""
-    if not finished and status in {"queued", "starting"}:
+    started = job.get("started_at") or ""
+    queued = job.get("queued_at") or ""
+    job["wait_h"] = format_duration_between(queued, started or finished) if queued else "-"
+    if not started or status in {"queued", "starting"}:
         job["duration_h"] = "-"
     elif not finished and status in {"running", "stopping"}:
-        job["duration_h"] = format_duration_between(job.get("started_at") or "") + " bisher"
+        job["duration_h"] = format_duration_between(started) + " bisher"
     else:
-        job["duration_h"] = format_duration_between(job.get("started_at") or "", finished)
+        job["duration_h"] = format_duration_between(started, finished)
     return job
 
 
@@ -4313,8 +4321,8 @@ def start_script_job(script_name: str, source: str = "manual", *, slot: Optional
         reserve_schedule_target(con, slot, f"script:{path.name}")
         cur = con.execute(
             """
-            INSERT INTO jobs(mirror_id, mirror_name, job_type, script_name, status, dry_run, command, command_json, log_path, started_at, source)
-            VALUES (NULL, ?, 'script', ?, 'queued', 0, ?, ?, ?, ?, ?)
+            INSERT INTO jobs(mirror_id, mirror_name, job_type, script_name, status, dry_run, command, command_json, log_path, queued_at, started_at, source)
+            VALUES (NULL, ?, 'script', ?, 'queued', 0, ?, ?, ?, ?, '', ?)
             """,
             (f"Script: {path.name}", path.name, shell_join(cmd), json.dumps(cmd, ensure_ascii=False), str(log_path), queued_at, source),
         )
@@ -4769,8 +4777,8 @@ def start_mirror_time_sync_job(mirror_id: int, source: str = "manual-time-sync")
     with db() as con:
         cur = con.execute(
             """
-            INSERT INTO jobs(mirror_id, mirror_name, job_type, status, dry_run, command, command_json, log_path, started_at, source)
-            VALUES (?, ?, 'time_sync', 'queued', 0, ?, ?, ?, ?, ?)
+            INSERT INTO jobs(mirror_id, mirror_name, job_type, status, dry_run, command, command_json, log_path, queued_at, started_at, source)
+            VALUES (?, ?, 'time_sync', 'queued', 0, ?, ?, ?, ?, '', ?)
             """,
             (mirror_id, mirror["name"], "Mirror-Zeitabgleich", json.dumps(cmd, ensure_ascii=False), str(log_path), queued_at, source),
         )
@@ -4814,8 +4822,8 @@ def start_job(mirror_id: int, dry_run: bool = False, source: str = "manual", *, 
         reserve_schedule_target(con, slot, f"mirror:{mirror_id}")
         cur = con.execute(
             """
-            INSERT INTO jobs(mirror_id, mirror_name, status, dry_run, command, command_json, log_path, started_at, source)
-            VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)
+            INSERT INTO jobs(mirror_id, mirror_name, status, dry_run, command, command_json, log_path, queued_at, started_at, source)
+            VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, '', ?)
             """,
             (mirror_id, mirror["name"], 1 if dry_run else 0, shell_join(cmd), json.dumps(cmd, ensure_ascii=False), str(log_path), queued_at, source),
         )
@@ -4959,13 +4967,17 @@ def run_streamed_process_attempt(
             RUNNING_PROCESSES[job_id] = proc
         with db() as con:
             con.execute(
-                "UPDATE jobs SET status='running', pid=?, started_at=COALESCE(started_at, ?) WHERE id=?",
+                "UPDATE jobs SET status='running', pid=?, "
+                "started_at=CASE WHEN status='starting' THEN ? ELSE started_at END WHERE id=?",
                 (proc.pid, started_time, job_id),
             )
 
     captured = deque()
     captured_size = 0
     try:
+        if row["status"] == "starting":
+            log.write(f"[{started_time}] Status: running\n")
+            log.flush()
         assert proc.stdout is not None
         for line in proc.stdout:
             note = transfers.observe(line) if transfers else ""
@@ -5151,10 +5163,7 @@ def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> 
     cancel_event: Optional[threading.Event] = None
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "a", encoding="utf-8", errors="replace") as log:
-        started_time = now_iso()
         started_epoch = time.time()
-        log.write(f"[{started_time}] Status: running\n")
-        log.flush()
         try:
             if job_type == "time_sync":
                 mirror_for_job = get_mirror(mirror_id_for_job) if mirror_id_for_job is not None else None
@@ -5163,9 +5172,12 @@ def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> 
                 cancel_event = threading.Event()
                 with INTERNAL_JOB_CANCEL_EVENTS_LOCK:
                     INTERNAL_JOB_CANCEL_EVENTS[job_id] = cancel_event
+                started_time = now_iso()
                 with db() as con:
                     if not con.execute("UPDATE jobs SET status='running', pid=NULL, started_at=? WHERE id=? AND status='starting'", (started_time, job_id)).rowcount:
                         raise MirrorTimeSyncCancelled("Zeitabgleich vor dem Start gestoppt.")
+                log.write(f"[{started_time}] Status: running\n")
+                log.flush()
                 synchronize_mirror_timestamps(mirror_for_job, log=log, cancel_event=cancel_event)
                 exit_code = 0
                 status = "success"
@@ -5223,6 +5235,7 @@ def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> 
                     cancel_event = threading.Event()
                     with INTERNAL_JOB_CANCEL_EVENTS_LOCK:
                         INTERNAL_JOB_CANCEL_EVENTS[job_id] = cancel_event
+                started_time = now_iso()
                 attempt_index = 0
                 while True:
                     if attempt_index > 0:
@@ -5340,7 +5353,10 @@ def run_job_thread(job_id: int, cmd: List[str], log_path: Path, source: str) -> 
                 except Exception as exc:
                     log.write(f"[{now_iso()}] WARNUNG: Temporäre {label} konnte nicht entfernt werden: {exc}\n")
             finished_time = now_iso()
-            duration_h = format_duration_between(started_time, finished_time)
+            # A cancelled or failed launch never acquired a start time.
+            with db() as con:
+                timing = con.execute("SELECT started_at FROM jobs WHERE id=?", (job_id,)).fetchone()
+            duration_h = format_duration_between(timing["started_at"] if timing else "", finished_time)
             log.write(f"\n[{finished_time}] Ende Status={status} Exit-Code={exit_code} Dauer={duration_h}\n")
             log.flush()
             with db() as con:
@@ -5835,7 +5851,7 @@ def cleanup_old_jobs_and_logs() -> Dict[str, int]:
             SELECT id, log_path
             FROM jobs
             WHERE status NOT IN ('queued','starting','running','stopping')
-              AND COALESCE(finished_at, started_at) < ?
+              AND COALESCE(NULLIF(finished_at, ''), NULLIF(started_at, ''), NULLIF(queued_at, '')) < ?
             ORDER BY id ASC
             """,
             (cutoff_s,),
@@ -5917,7 +5933,10 @@ def parse_hhmm(value: str) -> Tuple[int, int]:
 def last_non_dry_job(mirror_id: int) -> Optional[Dict[str, Any]]:
     with db() as con:
         row = con.execute(
-            "SELECT * FROM jobs WHERE mirror_id=? AND dry_run=0 ORDER BY started_at DESC LIMIT 1",
+            # Keep legacy schedules anchored to the dispatch time even when
+            # a job waits across midnight or is cancelled before execution.
+            """SELECT *, COALESCE(NULLIF(queued_at, ''), started_at) AS dispatched_at
+               FROM jobs WHERE mirror_id=? AND dry_run=0 ORDER BY dispatched_at DESC, id DESC LIMIT 1""",
             (mirror_id,),
         ).fetchone()
         return row_to_dict(row) if row else None
@@ -5995,7 +6014,7 @@ def next_due_for_legacy_profile(mirror: Dict[str, Any], now: dt.datetime) -> Opt
     if mode == "interval":
         interval = max(1, int(mirror.get("interval_hours") or 24))
         last = last_non_dry_job(int(mirror["id"]))
-        last_start = parse_dt_value(last.get("started_at") if last else "")
+        last_start = parse_dt_value(last.get("dispatched_at") if last else "")
         if not last_start:
             return now
         return last_start + dt.timedelta(hours=interval)
@@ -6319,7 +6338,7 @@ def scheduler_scan() -> None:
             last_start = None
             if last:
                 try:
-                    last_start = dt.datetime.fromisoformat(last["started_at"])
+                    last_start = dt.datetime.fromisoformat(last["dispatched_at"])
                 except Exception:
                     last_start = None
 
@@ -9345,7 +9364,8 @@ def job_stream(job_id: int):
             position = max(0, int(request.headers.get("Last-Event-ID") or request.args.get("offset", "0")))
         except Exception:
             position = 0
-        last_status = None
+        last_timing = None
+        language = current_language()
         last_heartbeat = time.monotonic()
         try:
             while True:
@@ -9372,15 +9392,18 @@ def job_stream(job_id: int):
                     except Exception as exc:
                         data = json.dumps({"chunk": f"\n[Live-Log Fehler: {exc}]\n", "status": row["status"], "offset": position})
                         yield f"event: log\ndata: {data}\n\n"
-                if row["status"] != last_status:
-                    data = json.dumps({"status": row["status"]})
+                job = enrich_job_duration(dict(row))
+                timing = {"status": job["status"], "started_at": job["started_at"],
+                          "wait_h": job["wait_h"], "duration_h": translate_text(job["duration_h"], language)}
+                if timing != last_timing:
+                    data = json.dumps(timing)
                     yield f"event: status\ndata: {data}\n\n"
-                    last_status = row["status"]
+                    last_timing = timing
                 if row["status"] not in ACTIVE_JOB_STATUSES:
                     # Job- und Logschreiber erhalten kurz Zeit, die letzten Daten zu
                     # persistieren, bevor Dauer und Diagnose an den Browser gehen.
                     time.sleep(1)
-                    final_job = enrich_job_duration(row_to_dict(row))
+                    final_job = job
                     diagnosis_html = ""
                     try:
                         diagnosis_html = render_template(
@@ -9393,9 +9416,8 @@ def job_stream(job_id: int):
                     except Exception as exc:
                         log_webui_exception(f"job_stream diagnosis job={job_id}", exc)
                     data = json.dumps({
-                        "status": final_job.get("status") or "",
+                        **timing,
                         "finished_at": final_job.get("finished_at") or "",
-                        "duration_h": final_job.get("duration_h") or "",
                         "diagnosis_html": diagnosis_html,
                     })
                     yield f"event: done\ndata: {data}\n\n"
@@ -14304,8 +14326,8 @@ BUILTIN_HELP = {
     "en": "# DebMirror Manager\n\nThe detailed README.md documentation was not found. Check the project installation.\n",
 }
 BUILTIN_RELEASE_NOTES = {
-    "de": "# Release Notes\n\n## v1.1.2\n\n- Ersatz-Release-Notes. Normalerweise wird RELEASE_NOTES.de.md aus dem Projektordner gelesen.\n",
-    "en": "# Release Notes\n\n## v1.1.2\n\n- Fallback release notes. RELEASE_NOTES.md is normally loaded from the project directory.\n",
+    "de": "# Release Notes\n\n## v1.1.3\n\n- Ersatz-Release-Notes. Normalerweise wird RELEASE_NOTES.de.md aus dem Projektordner gelesen.\n",
+    "en": "# Release Notes\n\n## v1.1.3\n\n- Fallback release notes. RELEASE_NOTES.md is normally loaded from the project directory.\n",
 }
 
 # ---------------------------------------------------------------------------

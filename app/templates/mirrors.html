@@ -71,7 +71,7 @@
         </td>
         <td data-label="Repository" data-sort-value="{{ (m.method ~ '://' ~ m.host ~ '/' ~ m.root_path)|lower }}"><small>{{ m.method }}://{{ m.host }}/{{ m.root_path }}<br>{{ m.dists }} · {{ m.sections }} · {{ m.archs }}</small></td>
         <td data-label="Zeitplan">{{ m.schedule_display }}</td>
-        <td data-label="Letzter Job">{% if m.last_job %}<a href="{{ url_for('job_detail', job_id=m.last_job.id) }}"><span class="badge {{ m.last_job.status }}">{{ m.last_job.status }}</span></a><br><small>#{{ m.last_job.id }} {{ m.last_job.started_at }} · {{ m.last_job.duration_h }}<br>{{ m.last_job.source_h }}</small>{% else %}<small>noch kein Lauf</small>{% endif %}</td>
+        <td data-label="Letzter Job">{% if m.last_job %}<a href="{{ url_for('job_detail', job_id=m.last_job.id) }}"><span class="badge {{ m.last_job.status }}">{{ m.last_job.status }}</span></a><br><small>#{{ m.last_job.id }} {{ m.last_job.started_at or '-' }} · {{ m.last_job.duration_h }}<br>{{ m.last_job.source_h }}</small>{% else %}<small>noch kein Lauf</small>{% endif %}</td>
         <td data-label="Aktionen" class="actions compact-actions">
           <a class="button" href="{{ url_for('mirror_detail', mirror_id=m.id) }}">Öffnen</a>
           {% if is_admin %}<a class="button" href="{{ url_for('mirror_edit', mirror_id=m.id) }}">Bearbeiten</a>{% endif %}

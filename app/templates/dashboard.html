@@ -129,7 +129,7 @@
                 {% if m.size_info.error %}<br><small>{{ m.size_info.error }}</small>{% endif %}
               </td>
               <td data-label="Zeitplan">{{ m.schedule_display }}</td>
-              <td data-label="Letzter Job">{% if m.last_job %}<a class="job-summary-link" href="{{ url_for('job_detail', job_id=m.last_job.id) }}" title="Job #{{ m.last_job.id }} öffnen"><span class="badge {{ m.last_job.status }}">{{ m.last_job.status }}</span><br><small>#{{ m.last_job.id }} {{ m.last_job.started_at }} · {{ m.last_job.duration_h }}<br>{{ m.last_job.source_h }}</small></a>{% else %}<small>noch kein Lauf</small>{% endif %}</td>
+              <td data-label="Letzter Job">{% if m.last_job %}<a class="job-summary-link" href="{{ url_for('job_detail', job_id=m.last_job.id) }}" title="Job #{{ m.last_job.id }} öffnen"><span class="badge {{ m.last_job.status }}">{{ m.last_job.status }}</span><br><small>#{{ m.last_job.id }} {{ m.last_job.started_at or '-' }} · {{ m.last_job.duration_h }}<br>{{ m.last_job.source_h }}</small></a>{% else %}<small>noch kein Lauf</small>{% endif %}</td>
               <td data-label="Aktion">
                 {% if m.running_job %}
                 <a class="button" href="{{ url_for('job_detail', job_id=m.running_job.id) }}">Log</a>
@@ -171,7 +171,7 @@
                 {% endif %}
               </td>
               <td data-label="Zeitplan">{{ script.schedule_display }}</td>
-              <td data-label="Letzter Job">{% if script.last_job %}<a class="job-summary-link" href="{{ url_for('job_detail', job_id=script.last_job.id) }}" title="Job #{{ script.last_job.id }} öffnen"><span class="badge {{ script.last_job.status }}">{{ script.last_job.status }}</span><br><small>#{{ script.last_job.id }} {{ script.last_job.started_at }} · {{ script.last_job.duration_h }}<br>{{ script.last_job.source_h }}</small></a>{% else %}<small>noch kein Lauf</small>{% endif %}</td>
+              <td data-label="Letzter Job">{% if script.last_job %}<a class="job-summary-link" href="{{ url_for('job_detail', job_id=script.last_job.id) }}" title="Job #{{ script.last_job.id }} öffnen"><span class="badge {{ script.last_job.status }}">{{ script.last_job.status }}</span><br><small>#{{ script.last_job.id }} {{ script.last_job.started_at or '-' }} · {{ script.last_job.duration_h }}<br>{{ script.last_job.source_h }}</small></a>{% else %}<small>noch kein Lauf</small>{% endif %}</td>
               <td data-label="Aktion">
                 {% if script.running_job %}
                   <a class="button" href="{{ url_for('job_detail', job_id=script.running_job.id) }}">Log</a>
@@ -211,7 +211,7 @@
               <td>{{ j.mirror_name }}</td>
               <td><span class="badge {{ j.status }}">{{ j.status }}</span></td>
               <td><small>{{ j.source_h }}</small></td>
-              <td><small>{{ j.started_at }}</small></td>
+              <td><small>{{ j.started_at or '-' }}</small></td>
               <td>{{ j.duration_h or '-' }}</td>
               <td>{{ j.exit_code if j.exit_code is not none else '-' }}</td>
             </tr>

@@ -2,13 +2,11 @@
 
 DebMirror Manager is a Docker-based web interface for managing local APT repository mirrors. It focuses on `debmirror`, while custom `lftp`, `rsync`, vendor synchronization, and maintenance scripts can also be uploaded, scheduled, executed, and monitored as controlled jobs.
 
-Current version: **1.1.2**
+Current version: **1.1.3**
 
-- The final check accepts OpenPGP cleartext formatting differences in line endings, trailing spaces and tabs. This fixes false alarms on Docker and SCPCom mirrors.
-- A checksum entry for the top-level `Release` file in its own manifest no longer fails Webmin jobs. Nested `Release` files still undergo index verification.
-- Profiles with GPG verification still check signatures against the original files. Different content and unrepaired checksum mismatches still fail the job.
-- A successful manual size refresh immediately clears the completed pending entry and updates the queue count. Newer requests remain pending.
-- Refreshing a script target's size keeps you on the dashboard or the scripts page and shows the result there.
+- The job list and dashboard show the actual start of scheduled and manual jobs. Runtime starts with the first execution.
+- Job details show queue time and wait duration separately. Start and runtime update while the job runs.
+- Jobs cancelled before starting have no runtime. Retries preserve the first start time.
 
 ## Project status, affiliation, and licensing
 
@@ -54,7 +52,7 @@ DebMirror Manager can either be built locally from the release ZIP or started di
 ### Option A: Local build from the release ZIP
 
 ```bash
-unzip debmirror-manager-v1.1.2.zip
+unzip debmirror-manager-v1.1.3.zip
 cd debmirror-manager
 chmod +x install.sh update.sh set-admin-password.sh
 ./install.sh
@@ -70,10 +68,10 @@ The published image is available as:
 
 ```text
 ghcr.io/the-ab/debmirror-manager:latest
-ghcr.io/the-ab/debmirror-manager:v1.1.2
+ghcr.io/the-ab/debmirror-manager:v1.1.3
 ```
 
-`latest` follows the most recently published image. Use a concrete tag such as `v1.1.2` for controlled installations and reproducible updates.
+`latest` follows the most recently published image. Use a concrete tag such as `v1.1.3` for controlled installations and reproducible updates.
 
 The `docker-compose/` directory provides two standalone variants and full documentation for every ENV variable:
 
@@ -139,7 +137,7 @@ HTTP access lines are disabled by default so frequent live-log requests do not f
 
 Live logs use Server-Sent Events. Heartbeats keep quiet, long-running jobs connected. Leaving or reloading a job page is treated as a normal client disconnect and does not create a traceback.
 
-The locally built image has the fixed name `debmirror-manager:latest`. The published image variant uses `ghcr.io/the-ab/debmirror-manager:latest` or a version tag such as `ghcr.io/the-ab/debmirror-manager:v1.1.2`. The former Compose-generated image name `debmirror-manager-debmirror-manager:latest` is no longer created and is removed by maintenance scripts when it is unused.
+The locally built image has the fixed name `debmirror-manager:latest`. The published image variant uses `ghcr.io/the-ab/debmirror-manager:latest` or a version tag such as `ghcr.io/the-ab/debmirror-manager:v1.1.3`. The former Compose-generated image name `debmirror-manager-debmirror-manager:latest` is no longer created and is removed by maintenance scripts when it is unused.
 
 ## Updating
 
@@ -156,11 +154,11 @@ cp /path/to/debmirror-manager-vNEW.zip.sha256 updates/
 
 `update.sh` validates the ZIP version and SHA-256 checksum, creates backups, replaces project files, and rebuilds/restarts the local containers. Starting with v1.0.3, both an existing `docker-compose/.env` and `.env.no-nginx` are backed up and restored unchanged. Templates, Compose files, and local README files are updated to the new release.
 
-**ZIP update from v1.1.1 to v1.1.2:** Copy the ZIP and checksum into `updates/`, verify the checksum, and run the existing updater. Existing data and all three ENV files are preserved.
+**ZIP update from v1.1.2 to v1.1.3:** Copy the ZIP and checksum into `updates/`, verify the checksum, and run the existing updater. Existing data and all three ENV files are preserved.
 
 ```sh
-(cd updates && sha256sum -c debmirror-manager-v1.1.2.zip.sha256)
-bash ./update.sh --file updates/debmirror-manager-v1.1.2.zip
+(cd updates && sha256sum -c debmirror-manager-v1.1.3.zip.sha256)
+bash ./update.sh --file updates/debmirror-manager-v1.1.3.zip
 ```
 
 **One-time ZIP upgrade from v1.0.3 to v1.0.4:** The old updater does not know the new German policy files or `docs/`. Copy the ZIP and checksum file into `updates/`, verify the checksum, and use the new updater from the verified package. All three existing ENV files are preserved.
@@ -206,7 +204,7 @@ docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml pull
 docker compose --env-file .env.no-nginx -f compose.no-nginx.yaml up -d
 ```
 
-For a pinned image, first set `DMM_IMAGE_TAG=v1.1.2` or the desired newer version in the selected ENV file. Persistent data under `DATA_PATH` and mirror content under `MIRROR_PATH` remain intact during container updates.
+For a pinned image, first set `DMM_IMAGE_TAG=v1.1.3` or the desired newer version in the selected ENV file. Persistent data under `DATA_PATH` and mirror content under `MIRROR_PATH` remain intact during container updates.
 
 ## Language and appearance
 
@@ -422,6 +420,10 @@ A mirror profile can generate a client ZIP containing:
 Suites and architectures can be selected before export. The client base URL must point to the published local mirror rather than the upstream repository.
 
 ## Jobs and logs
+
+A schedule can queue several jobs at once. With a concurrency limit of one, each subsequent job starts when the previous one finishes. For example, a job queued at 02:00 and running from 02:10 to 02:13 shows ten minutes of waiting and three minutes of runtime.
+
+The API reports the enqueue time in `queued_at`. The `started_at` field stays empty until execution begins. The upgrade migrates pending jobs. Completed jobs keep their previous timestamps because older databases did not store their actual start separately.
 
 Jobs show source, status, start/end time, runtime, exit code, command summary, diagnostics, and complete logs. Active jobs provide live output through SSE.
 
