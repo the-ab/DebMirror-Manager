@@ -1,5 +1,14 @@
 # Release Notes
 
+## v1.1.4 (2026-12-21)
+
+### Container security maintenance
+
+- Updated Debian shadow packages in the application image for CVE-2026-150246.
+- Updated BusyBox in the optional Nginx image for CVE-2026-124747 and other Alpine security fixes.
+- Both images still support AMD64, ARM64 and ARMv7. For the optional mirror HTTP service, use the refreshed Nginx pin from this release. Updating the app tag alone does not update a pinned Nginx image.
+- No application behavior or schema changes.
+
 ## v1.1.3 (2026-12-19)
 
 - The job list and dashboard show the actual start of scheduled and manual jobs. Runtime starts with the first execution.

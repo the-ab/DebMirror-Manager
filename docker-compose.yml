@@ -41,7 +41,7 @@ services:
   mirror-nginx:
     profiles:
       - mirror-http
-    image: ghcr.io/the-ab/debmirror-manager:nginx-v1.1.3
+    image: ghcr.io/the-ab/debmirror-manager:nginx-v1.1.4
     container_name: debmirror-nginx
     ports:
       - "${MIRROR_HTTP_BIND_ADDRESS:-0.0.0.0}:${MIRROR_HTTP_PORT:-8110}:80"
