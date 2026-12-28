@@ -1,5 +1,13 @@
 # Release Notes
 
+## v1.1.5 (2026-12-28)
+
+### Sicherheitswartung für Container
+
+- OpenSSH-Client und zugehörige gemeinsame Dateien aus den signierten Debian-Trixie-Backports auf 1:10.6p2-1~bpo13+1 aktualisiert (CVE-2026-60002). Andere Abhängigkeiten verbleiben im unterstützten Trixie-Zweig.
+- AMD64, ARM64 und ARMv7 bleiben erhalten; das optionale Mirror-HTTP-Image erhält den zugehörigen Tag nginx-v1.1.5.
+- Keine Änderung am Anwendungsverhalten oder Datenbankschema.
+
 ## v1.1.4 (2026-12-21)
 
 ### Sicherheitswartung für Container

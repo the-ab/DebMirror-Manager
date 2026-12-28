@@ -36,7 +36,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     IMPORT_SCRIPT_DIR=/import-scripts \
     MIRROR_BASE=/mirror
 
-RUN apt-get update \
+# Backport only the OpenSSH client and its matching common files. Debian's
+# stable archive remains the source for every other runtime dependency.
+RUN printf '%s\n' 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-backports main' > /etc/apt/sources.list.d/dmm-openssh-backports.list \
+    && printf '%s\n' 'Package: openssh-client openssh-common' 'Pin: release n=trixie-backports' 'Pin-Priority: 100' '' 'Package: *' 'Pin: release n=trixie-backports' 'Pin-Priority: -1' > /etc/apt/preferences.d/dmm-openssh-backports \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -52,10 +56,15 @@ RUN apt-get update \
         libffi8 \
         lz4 \
         rsync \
-        openssh-client \
+        openssh-client=1:10.6p2-1~bpo13+1 \
+        openssh-common=1:10.6p2-1~bpo13+1 \
+        systemd-standalone-sysusers \
         xz-utils \
         bzip2 \
         tzdata \
+    && test "$(dpkg-query -W -f='${Version}' openssh-client)" = '1:10.6p2-1~bpo13+1' \
+    && test "$(dpkg-query -W -f='${Version}' openssh-common)" = '1:10.6p2-1~bpo13+1' \
+    && test "$(dpkg-query -W -f='${Version}\n' 2>/dev/null | grep -c '~bpo13' || :)" = 2 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

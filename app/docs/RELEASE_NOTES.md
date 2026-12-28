@@ -1,5 +1,13 @@
 # Release Notes
 
+## v1.1.5 (2026-12-28)
+
+### Container security maintenance
+
+- Updated the OpenSSH client and matching common files to the signed Debian Trixie backports package version 1:10.6p2-1~bpo13+1 for CVE-2026-60002. Other dependencies remain on the supported Trixie suite.
+- Retained AMD64, ARM64 and ARMv7, and paired the optional mirror HTTP image with nginx-v1.1.5.
+- No application behavior or schema changes.
+
 ## v1.1.4 (2026-12-21)
 
 ### Container security maintenance
